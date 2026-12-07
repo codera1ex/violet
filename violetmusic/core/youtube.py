@@ -4,6 +4,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import time
 import yt_dlp
@@ -46,6 +47,7 @@ class YouTube:
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
         self._inflight_downloads = self._inflight
         self._progressive_states: dict[tuple[str, bool], tuple[asyncio.Event, dict]] = {}
+        self._deno_logged = False
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._search_cache = self._metadata_cache
@@ -998,9 +1000,15 @@ class YouTube:
         if not source_path:
             source_path = self._find_cached_file(video_id, video)
 
+        if not self._deno_logged:
+            self._deno_logged = True
+            logger.info("yt-dlp runtime check: deno_path=%s", shutil.which("deno") or "NOT_FOUND")
+
         t_start = time.perf_counter()
         metrics: dict = {
             "t_hook_init": None,
+            "ydl_init_ms": 0.0,
+            "extract_info_ms": 0.0,
             "t_first_dl": None,
             "t_finished": None,
             "dl_bytes": 0,
@@ -1114,8 +1122,11 @@ class YouTube:
             extracted_meta: dict[str, str] = {"title": title, "artist": artist}
 
             def _download():
+                t_ydl_start = time.perf_counter()
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    metrics["t_hook_init"] = time.perf_counter()
+                    t_hook_init = time.perf_counter()
+                    metrics["t_hook_init"] = t_hook_init
+                    metrics["ydl_init_ms"] = (t_hook_init - t_ydl_start) * 1000.0
                     try:
                         info = ydl.extract_info(url, download=True)
                         if info:
@@ -1137,6 +1148,8 @@ class YouTube:
                     except Exception as ex:
                         logger.warning("Download failed: %s", sanitize_error(ex))
                         return None
+                    finally:
+                        metrics["extract_info_ms"] = (time.perf_counter() - t_hook_init) * 1000.0
                 if Path(filename).exists():
                     return filename
                 if not video:
@@ -1182,9 +1195,9 @@ class YouTube:
         t_first = metrics["t_first_dl"] or metrics["t_finished"] or t_end
         t_hook_init = metrics["t_hook_init"] or t_start
         t_fin = metrics["t_finished"] or t_end
-        extract_ms = (t_first - t_start) * 1000.0
-        pre_dl_ms = max(0.0, (t_hook_init - t_start) * 1000.0)
-        hook_wait_ms = max(0.0, (t_first - t_hook_init) * 1000.0)
+        ydl_init_ms = metrics["ydl_init_ms"]
+        extract_info_ms = metrics["extract_info_ms"]
+        first_hook_ms = max(0.0, (t_first - t_hook_init) * 1000.0)
         download_ms = max(0.0, (t_fin - t_first) * 1000.0)
         postprocess_ms = max(0.0, (t_end - t_fin) * 1000.0)
         try:
@@ -1200,13 +1213,13 @@ class YouTube:
         ext_label = metrics["ext"] or (Path(final_path).suffix.lstrip(".") if final_path else "unknown")
         acodec_label = metrics["acodec"] or "unknown"
         logger.info(
-            "cold_dl_stats id=%s fmt=%s/%s extract=%.0fms (pre_dl=%.0fms hook_wait=%.0fms) dl=%.0fms post=%.0fms size=%.1fKB speed=%.1fKB/s",
+            "cold_dl_stats id=%s fmt=%s/%s ydl_init=%.0fms extract_info=%.0fms first_hook=%.0fms dl=%.0fms post=%.0fms size=%.1fKB speed=%.1fKB/s",
             video_id,
             ext_label,
             acodec_label,
-            extract_ms,
-            pre_dl_ms,
-            hook_wait_ms,
+            ydl_init_ms,
+            extract_info_ms,
+            first_hook_ms,
             download_ms,
             postprocess_ms,
             size_kb,
