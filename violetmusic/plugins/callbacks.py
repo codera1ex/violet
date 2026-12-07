@@ -2,6 +2,7 @@
 # Violet Music
 
 
+import html
 import re
 
 from pyrogram import enums, errors, filters, types
@@ -91,13 +92,19 @@ async def _controls(_, query: types.CallbackQuery):
         async with utils.get_chat_lock(chat_id):
             if not await db.get_call(chat_id):
                 return await utils.safe_answer_callback(
-                    query, query.lang["not_playing"], show_alert=True
+                    query, "No active stream", show_alert=True
                 )
-            reached, current, required = await anon.add_skip_vote(chat_id, user_id)
-            if not reached:
+            curr = queue.get_current(chat_id)
+            track_key = f"{curr.id}:{curr.title}" if curr else "none"
+            v_status, count, req = anon.cast_skip_vote(chat_id, user_id, track_key)
+            if v_status == "already_voted":
+                return await utils.safe_answer_callback(
+                    query, "You already voted to skip!", show_alert=True
+                )
+            if v_status == "voted":
                 await utils.safe_answer_callback(
                     query,
-                    f"🗳 Vote skip: {current}/{required} votes",
+                    f"🗳 Vote Skip: {count}/{req} votes",
                     show_alert=False,
                 )
                 raw_text = (
@@ -106,7 +113,7 @@ async def _controls(_, query: types.CallbackQuery):
                     else (query.message.text.html if query.message.text else "")
                 )
                 mtext = re.sub(
-                    r"\n\n(?:<blockquote>.*?</blockquote>|<i>.*?</i>)$",
+                    r"\n\n(?:⏸|▶|🔁|⏭|⏹|✨|🗳).*$",
                     "",
                     raw_text,
                     flags=re.DOTALL,
@@ -114,21 +121,22 @@ async def _controls(_, query: types.CallbackQuery):
                 curr_item = queue.get_current(chat_id)
                 return await utils.safe_edit_message(
                     query.message,
-                    f"{mtext}\n\n🗳 𝖵𝗈𝗍𝖾 𝗌𝗄𝗂𝗉: {current}/{required} · 𝖻𝗒 {user}",
+                    f"{mtext}\n\n🗳 𝖵𝗈𝗍𝖾 𝖲𝗄𝗂𝗉 · {count}/{req} 𝗏𝗈𝗍𝖾𝗌 (𝖻𝗒 {user})",
                     reply_markup=buttons.controls(
                         chat_id,
-                        status=f"Skip Vote: {current}/{required}",
+                        status=f"Vote Skip: {count}/{req}",
                         autoplay=await db.get_autoplay(chat_id),
                         vidid=curr_item.id if curr_item else None,
                     ),
                 )
             await utils.safe_answer_callback(
-                query, f"⏭ Vote skip passed ({current}/{required})!"
+                query, f"⏭ Vote-skipped ({req}/{req})!"
             )
+            anon.clear_skip_votes(chat_id)
             await anon.play_next(chat_id)
             await utils.safe_send(
                 chat_id,
-                f"⏭ 𝖲𝗄𝗂𝗉𝗉𝖾𝖽 𝗍𝗈 𝗇𝖾𝗑𝗍 · 𝖻𝗒 {user} ({current}/{required})",
+                f"⏭ 𝖵𝗈𝗍𝖾-𝗌𝗄𝗂𝗉𝗉𝖾𝖽 ({req}/{req}) · 𝖻𝗒 {user}",
             )
             try:
                 await query.message.delete()
@@ -251,7 +259,7 @@ async def _controls(_, query: types.CallbackQuery):
                     else (query.message.text.html if query.message.text else "")
                 )
                 mtext = re.sub(
-                    r"\n\n(?:<blockquote>.*?</blockquote>|<i>.*?</i>)$",
+                    r"\n\n(?:⏸|▶|🔁|⏭|⏹|✨|🗳).*$",
                     "",
                     raw_text,
                     flags=re.DOTALL,
@@ -270,6 +278,55 @@ async def _controls(_, query: types.CallbackQuery):
                 )
         except Exception:
             pass
+
+
+@app.on_callback_query(filters.regex(r"^voteskip_cast$") & ~app.bl_users)
+@lang.language()
+async def _voteskip_cast(_, query: types.CallbackQuery):
+    chat_id = query.message.chat.id
+    user_id = query.from_user.id
+    name = html.escape(query.from_user.first_name or "Listener")
+    mention = f'<a href="tg://user?id={user_id}">{name}</a>'
+
+    async with utils.get_chat_lock(chat_id):
+        if not await db.get_call(chat_id):
+            return await utils.safe_answer_callback(
+                query, "No active stream", show_alert=True
+            )
+        curr = queue.get_current(chat_id)
+        track_key = f"{curr.id}:{curr.title}" if curr else "none"
+        v_status, count, req = anon.cast_skip_vote(chat_id, user_id, track_key)
+
+        if v_status == "already_voted":
+            return await utils.safe_answer_callback(
+                query, "You already voted to skip!", show_alert=True
+            )
+
+        if v_status == "passed":
+            await utils.safe_answer_callback(query, f"⏭ Vote-skipped ({req}/{req})!")
+            anon.clear_skip_votes(chat_id)
+            await anon.play_next(chat_id)
+            return await utils.safe_edit_message(
+                query.message,
+                f"⏭ 𝖵𝗈𝗍𝖾-𝗌𝗄𝗂𝗉𝗉𝖾𝖽 ({req}/{req}) · 𝖻𝗒 {mention}",
+            )
+
+        await utils.safe_answer_callback(query, f"🗳 Vote Skip ({count}/{req})")
+        markup = types.InlineKeyboardMarkup(
+            [
+                [
+                    types.InlineKeyboardButton(
+                        text=utils.to_sans(f"🗳 Vote Skip ({count}/{req})"),
+                        callback_data="voteskip_cast",
+                    )
+                ]
+            ]
+        )
+        await utils.safe_edit_message(
+            query.message,
+            f"🗳 𝖵𝗈𝗍𝖾 𝖲𝗄𝗂𝗉 · {count}/{req} 𝗏𝗈𝗍𝖾𝗌 (𝖻𝗒 {mention})",
+            reply_markup=markup,
+        )
 
 
 @app.on_callback_query(filters.regex(r"^ui\b") & ~app.bl_users)

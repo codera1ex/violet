@@ -3,6 +3,7 @@
 
 
 import asyncio
+import html
 import os
 import time
 from collections import defaultdict, deque
@@ -27,7 +28,8 @@ class TgCall(PyTgCalls):
         self._consecutive_autoplay: dict[int, int] = defaultdict(int)
         self._staged_autoplay: dict[int, Track] = {}
         self._autoplay_prefetch_tasks: dict[int, asyncio.Task] = {}
-        self._skip_votes: dict[int, set[int]] = defaultdict(set)
+        self._skip_votes: dict[int, tuple[str, set[int]]] = {}
+        self.VOTE_SKIP_THRESHOLD = 3
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -73,23 +75,34 @@ class TgCall(PyTgCalls):
         # Autoplay pre-staging disabled to protect VPS bandwidth and IP reputation.
         return
 
-    async def add_skip_vote(self, chat_id: int, user_id: int) -> tuple[bool, int, int]:
-        human_count = 1
-        try:
-            client = await db.get_assistant(chat_id)
-            ub = await db.get_client(chat_id)
-            participants = await client.get_participants(chat_id)
-            ub_id = getattr(ub, "id", None)
-            counted = sum(1 for p in participants if getattr(p, "user_id", None) != ub_id)
-            if counted > 0:
-                human_count = counted
-        except Exception:
-            human_count = 1
+    def clear_skip_votes(self, chat_id: int) -> None:
+        self._skip_votes.pop(chat_id, None)
 
-        required = max(1, (human_count // 2) + 1) if human_count > 1 else 1
-        self._skip_votes[chat_id].add(user_id)
-        current = len(self._skip_votes[chat_id])
-        return current >= required, current, required
+    def cast_skip_vote(
+        self, chat_id: int, user_id: int, track_key: str
+    ) -> tuple[str, int, int]:
+        existing = self._skip_votes.get(chat_id)
+        if not existing or existing[0] != track_key:
+            voters: set[int] = set()
+            self._skip_votes[chat_id] = (track_key, voters)
+        else:
+            voters = existing[1]
+
+        if user_id in voters:
+            return "already_voted", len(voters), self.VOTE_SKIP_THRESHOLD
+
+        voters.add(user_id)
+        count = len(voters)
+        if count >= self.VOTE_SKIP_THRESHOLD:
+            self._skip_votes.pop(chat_id, None)
+            return "passed", count, self.VOTE_SKIP_THRESHOLD
+        return "voted", count, self.VOTE_SKIP_THRESHOLD
+
+    async def add_skip_vote(self, chat_id: int, user_id: int) -> tuple[bool, int, int]:
+        curr = queue.get_current(chat_id)
+        track_key = f"{curr.id}:{curr.title}" if curr else "none"
+        status, count, req = self.cast_skip_vote(chat_id, user_id, track_key)
+        return status == "passed", count, req
 
     async def stop(self, chat_id: int) -> None:
         client = await db.get_assistant(chat_id)
@@ -281,17 +294,26 @@ class TgCall(PyTgCalls):
                     "party_upbeat": "Upbeat",
                     "neutral": "Balanced",
                 }
+                _safe_title = html.escape(media.title or "Unknown")
+                _safe_url = html.escape(media.url or "", quote=True)
+                _safe_user = (
+                    media.user
+                    if media.user and "<a " in media.user
+                    else html.escape(str(media.user or "Unknown"))
+                )
                 _title_html = (
-                    f"<a href='{media.url}'>{media.title}</a>"
-                    if media.url
-                    else f"<b>{media.title}</b>"
+                    f"<a href='{_safe_url}'>{_safe_title}</a>"
+                    if _safe_url
+                    else f"<b>{_safe_title}</b>"
                 )
                 text = (
+                    "<blockquote>"
                     '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b><u>Now Playing</u></b>\n\n'
                     f'<tg-emoji emoji-id="5352809547619773282">▶</tg-emoji> <b>Title:</b> {_title_html}\n'
-                    f'<tg-emoji emoji-id="5422649048436675690">⏱</tg-emoji> <b>Duration:</b> {media.duration} min\n'
+                    f'<tg-emoji emoji-id="5422649048436675690">⏱</tg-emoji> <b>Duration:</b> {html.escape(str(media.duration or "00:00"))} min\n'
                     f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Vibe:</b> {_mood_labels.get(_mood, "Balanced")}\n'
-                    f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {media.user}'
+                    f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {_safe_user}'
+                    "</blockquote>"
                 )
                 keyboard = buttons.controls(
                     chat_id,

@@ -4,12 +4,40 @@
 
 import asyncio
 import html
+import random
 from pyrogram import enums, filters, types
 
-from violetmusic import anon, app, config, db, lang, queue, yt
+from violetmusic import anon, app, config, db, lang, logger, queue, yt
 from violetmusic.helpers import buttons, utils
 from violetmusic.plugins.discover import record_and_announce_streak
 from violetmusic.plugins.misc import schedule_prefetch
+
+DEDICATION_TEMPLATES: tuple[str, ...] = (
+    "💌 𝖣𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 𝗍𝗈 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "🎶 𝖠 𝗌𝗉𝖾𝖼𝗂𝖺𝗅 𝗍𝗋𝖺𝖼𝗄 𝖿𝗈𝗋 {receiver} 𝖿𝗋𝗈𝗆 {sender} · {track}",
+    "✨ {sender} 𝗌𝖾𝗇𝗍 𝗍𝗁𝗂𝗌 𝗏𝗂𝖻𝖾 𝖿𝗈𝗋 {receiver} — {track}",
+    "🌙 𝖫𝖺𝗍𝖾-𝗇𝗂𝗀𝗁𝗍 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇 𝗍𝗈 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "💫 𝖲𝗈𝗆𝖾 𝗆𝖾𝗅𝗈𝖽𝗂𝖾𝗌 𝗌𝖺𝗒 𝗂𝗍 𝖻𝖾𝗍𝗍𝖾𝗋 · {sender} ➝ {receiver} ({track})",
+    "🥀 𝖣𝗂𝗅 𝗌𝖾 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 𝗍𝗈 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "🎧 𝖯𝗅𝖺𝗒𝗂𝗇𝗀 𝖿𝗈𝗋 {receiver} · 𝖼𝗁𝗈𝗌𝖾𝗇 𝖻𝗒 {sender} — {track}",
+    "💜 {sender} 𝗐𝖺𝗇𝗍𝗌 {receiver} 𝗍𝗈 𝗁𝖾𝖺𝗋 𝗍𝗁𝗂𝗌 · {track}",
+    "🌸 𝖠 𝗐𝖺𝗋𝗆 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇 𝗍𝗈 {receiver} 𝖿𝗋𝗈𝗆 {sender} — {track}",
+    "🔥 𝖲𝗉𝖾𝖼𝗂𝖺𝗅 𝗋𝖾𝗊𝗎𝖾𝗌𝗍 𝖿𝗈𝗋 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "🎵 𝖥𝗋𝗈𝗆 {sender} 𝗐𝗂𝗍𝗁 𝗀𝗈𝗈𝖽 𝗏𝗂𝖻𝖾𝗌 𝖿𝗈𝗋 {receiver} · {track}",
+    "✨ 𝖳𝗁𝗂𝗌 𝗈𝗇𝖾'𝗌 𝖿𝗈𝗋 {receiver} · 𝗌𝖾𝗇𝗍 𝖻𝗒 {sender} — {track}",
+    "🌙 𝖬𝗂𝖽𝗇𝗂𝗀𝗁𝗍 𝗆𝖾𝗅𝗈𝖽𝗒 𝖿𝗈𝗋 {receiver} · 𝖻𝗒 {sender} ({track})",
+    "💞 𝖲𝗈𝗇𝗀 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇 · {sender} ➝ {receiver} — {track}",
+    "🎼 𝖳𝗎𝗇𝖾𝖽 𝖿𝗈𝗋 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "🌟 {sender} 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 {track} 𝗍𝗈 {receiver}",
+)
+
+
+def _format_dedication(receiver: str, sender: str, track: str) -> str:
+    template = random.choice(DEDICATION_TEMPLATES)
+    try:
+        return template.format(receiver=receiver, sender=sender, track=track)
+    except Exception:
+        return f"💌 𝖣𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 𝗍𝗈 {receiver} · 𝖻𝗒 {sender} — {track}"
 
 
 async def _ensure_assistant_in_chat(m: types.Message) -> bool:
@@ -105,79 +133,83 @@ async def _dedicate(_, m: types.Message):
     if len(queue.get_queue(m.chat.id)) >= config.QUEUE_LIMIT:
         return await m.reply_text(m.lang["play_queue_full"].format(config.QUEUE_LIMIT))
 
-    if not await _ensure_assistant_in_chat(m):
-        return
-
-    prewarm_task = (
-        asyncio.create_task(anon.prewarm_call(m.chat.id))
-        if not await db.get_call(m.chat.id)
-        else None
-    )
     sent = await m.reply_text(m.lang["play_searching"])
-    url = query if yt.valid(query) else None
-    file = await yt.search(url or query, sent.id, video=False)
-    if not file:
-        if prewarm_task and not prewarm_task.done():
-            prewarm_task.cancel()
-        return await utils.safe_edit_message(
-            sent, m.lang["play_not_found"].format(config.SUPPORT_CHAT)
-        )
+    prewarm_task: asyncio.Task | None = None
 
-    if file.duration_sec > config.DURATION_LIMIT:
-        if prewarm_task and not prewarm_task.done():
-            prewarm_task.cancel()
-        return await utils.safe_edit_message(
-            sent, m.lang["play_duration_limit"].format(config.DURATION_LIMIT // 60)
-        )
+    try:
+        if not await _ensure_assistant_in_chat(m):
+            return
 
-    sender_name = html.escape(m.from_user.first_name or "Listener")
-    recv_name = html.escape(receiver.first_name or "Listener")
-    sender_mention = f'<a href="tg://user?id={m.from_user.id}">{sender_name}</a>'
-    recv_mention = f'<a href="tg://user?id={receiver.id}">{recv_name}</a>'
-    file.user = f"{sender_mention} → {recv_mention}"
+        if not await db.get_call(m.chat.id):
+            prewarm_task = asyncio.create_task(anon.prewarm_call(m.chat.id))
 
-    if file.id:
-        asyncio.create_task(
-            record_and_announce_streak(
-                chat_id=m.chat.id,
-                user=m.from_user,
-                video_id=file.id,
-                title=file.title or "Unknown",
-                channel_name=getattr(file, "channel_name", "") or "",
-                is_group=True,
+        url = utils.get_url(m) or (query if yt.valid(query) else None)
+        file = await yt.search(url or query, sent.id, video=False)
+        if not file:
+            return await utils.safe_edit_message(
+                sent, m.lang["play_not_found"].format(config.SUPPORT_CHAT)
             )
-        )
-    asyncio.create_task(db.record_dedication(m.from_user.id, receiver.id))
 
-    async with utils.get_chat_lock(m.chat.id):
-        position = queue.add(m.chat.id, file)
-        if position != 0 or await db.get_call(m.chat.id):
-            anon.invalidate_autoplay(m.chat.id)
-            await utils.safe_edit_message(
-                sent,
-                m.lang["play_queued"].format(
-                    position,
-                    file.url,
-                    file.title,
-                    file.duration,
-                    file.user,
-                ),
-                reply_markup=buttons.play_queued(
-                    m.chat.id, file.id, m.lang["play_now"]
-                ),
+        if file.duration_sec > config.DURATION_LIMIT:
+            return await utils.safe_edit_message(
+                sent, m.lang["play_duration_limit"].format(config.DURATION_LIMIT // 60)
             )
-            schedule_prefetch(m.chat.id, lookahead=1)
-        else:
-            if prewarm_task is not None:
-                file.file_path, _ = await asyncio.gather(
-                    anon.resolve_playable_path(file),
-                    prewarm_task,
+
+        sender_name = html.escape(m.from_user.first_name or "Listener")
+        recv_name = html.escape(receiver.first_name or "Listener")
+        sender_mention = f'<a href="tg://user?id={m.from_user.id}">{sender_name}</a>'
+        recv_mention = f'<a href="tg://user?id={receiver.id}">{recv_name}</a>'
+        safe_title = html.escape(file.title or "Unknown")
+        file.user = f"{sender_mention} → {recv_mention}"
+
+        if file.id:
+            asyncio.create_task(
+                record_and_announce_streak(
+                    chat_id=m.chat.id,
+                    user=m.from_user,
+                    video_id=file.id,
+                    title=file.title or "Unknown",
+                    channel_name=getattr(file, "channel_name", "") or "",
+                    is_group=True,
                 )
-            else:
-                file.file_path = await anon.resolve_playable_path(file)
-            await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
+            )
+        asyncio.create_task(db.record_dedication(m.from_user.id, receiver.id))
 
-    await utils.safe_send(
-        m.chat.id,
-        f"💌 𝖣𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 𝗍𝗈 {recv_mention} · 𝖻𝗒 {sender_mention} — {file.title}",
-    )
+        async with utils.get_chat_lock(m.chat.id):
+            position = queue.add(m.chat.id, file)
+            if position != 0 or await db.get_call(m.chat.id):
+                anon.invalidate_autoplay(m.chat.id)
+                await utils.safe_edit_message(
+                    sent,
+                    m.lang["play_queued"].format(
+                        position,
+                        file.url,
+                        safe_title,
+                        file.duration,
+                        file.user,
+                    ),
+                    reply_markup=buttons.play_queued(
+                        m.chat.id, file.id, m.lang["play_now"]
+                    ),
+                )
+                schedule_prefetch(m.chat.id, lookahead=1)
+            else:
+                if prewarm_task is not None:
+                    file.file_path, _ = await asyncio.gather(
+                        anon.resolve_playable_path(file),
+                        prewarm_task,
+                    )
+                else:
+                    file.file_path = await anon.resolve_playable_path(file)
+                await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
+
+        dedication_line = _format_dedication(recv_mention, sender_mention, safe_title)
+        await utils.safe_send(m.chat.id, dedication_line)
+    except Exception as exc:
+        logger.exception("Error in /dedicate for chat=%s: %s", m.chat.id, exc)
+        await utils.safe_edit_message(
+            sent, "❌ 𝖢𝗈𝗎𝗅𝖽 𝗇𝗈𝗍 𝗌𝖾𝗇𝖽 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇. 𝖯𝗅𝖾𝖺𝗌𝖾 𝗍𝗋𝗒 𝖺𝗀𝖺𝗂𝗇."
+        )
+    finally:
+        if prewarm_task is not None and not prewarm_task.done():
+            prewarm_task.cancel()
