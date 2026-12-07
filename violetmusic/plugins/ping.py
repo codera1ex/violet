@@ -18,17 +18,21 @@ async def _ping(_, m: types.Message):
     get_time = lambda s: (lambda r: (f"{r[-1]}, " if r[-1][:-4] != "0" else "") + ":".join(reversed(r[:-1])))([f"{v}{u}" for v, u in zip([s%60, (s//60)%60, (s//3600)%24, s//86400], ["s", "m", "h", "days"])])
     uptime = get_time(int(time.time() - boot))
     latency = round((time.time() - start) * 1000, 2)
-    await sent.edit_media(
-        media=types.InputMediaPhoto(
-            media=config.PING_IMG,
-            caption=m.lang["ping_pong"].format(
-                latency,
-                uptime,
-                psutil.cpu_percent(interval=0),
-                psutil.virtual_memory().percent,
-                psutil.disk_usage("/").percent,
-                await anon.ping(),
-            )
-        ),
-        reply_markup=buttons.ping_markup(m.lang["support"]),
+    caption = m.lang["ping_pong"].format(
+        latency,
+        uptime,
+        psutil.cpu_percent(interval=0),
+        psutil.virtual_memory().percent,
+        psutil.disk_usage("/").percent,
+        await anon.ping(),
     )
+    markup = buttons.ping_markup(m.lang["support"])
+    try:
+        if config.PING_IMG:
+            return await sent.edit_media(
+                media=types.InputMediaPhoto(media=config.PING_IMG, caption=caption),
+                reply_markup=markup,
+            )
+    except Exception:
+        pass
+    await sent.edit_text(caption, reply_markup=markup)

@@ -2,6 +2,7 @@
 # Violet Music
 
 import asyncio
+import os
 from pyrogram import enums, filters, types
 
 from violetmusic import app, config, db, lang
@@ -98,7 +99,9 @@ async def start(_, message: types.Message):
     private = message.chat.type == enums.ChatType.PRIVATE
     caption = build_start_caption(message.from_user.first_name, private)
     key = buttons.start_key(message.lang, private)
-    banner = config.START_IMG or config.PING_IMG
+    banner = config.START_IMG_URL or (
+        config.START_BANNER_PATH if os.path.isfile(config.START_BANNER_PATH) else None
+    )
 
     if banner:
         try:

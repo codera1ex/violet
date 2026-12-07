@@ -10,14 +10,12 @@ from pathlib import Path
 
 from ntgcalls import (ConnectionNotFound, TelegramServerError,
                       RTMPStreamingUnsupported, ConnectionError)
-from pyrogram.errors import (ChatSendMediaForbidden, ChatSendPhotosForbidden,
-                             MessageIdInvalid)
-from pyrogram.types import InputMediaPhoto, Message
+from pyrogram.types import Message
 from pytgcalls import PyTgCalls, exceptions, types
 from pytgcalls.pytgcalls_session import PyTgCallsSession
 
 from violetmusic import (app, config, db, lang, logger,
-                   queue, thumb, userbot, yt)
+                   queue, userbot, yt)
 from violetmusic.helpers import Media, Track, buttons, utils
 
 
@@ -258,10 +256,6 @@ class TgCall(PyTgCalls):
             )
             return await self.play_next(chat_id)
 
-        thumb_task: asyncio.Task[str] | None = None
-        if config.THUMB_GEN and not seek_time and isinstance(media, Track):
-            thumb_task = asyncio.create_task(thumb.generate(media))
-
         def _build_stream(path: str) -> types.MediaStream:
             return types.MediaStream(
                 media_path=path,
@@ -337,74 +331,58 @@ class TgCall(PyTgCalls):
                     (time.perf_counter() - t0) * 1000,
                 )
 
-                _thumb = (
-                    (await thumb_task if thumb_task else config.DEFAULT_THUMB)
-                    if config.THUMB_GEN
-                    else None
+                _mood = yt.detect_mood(
+                    f"{media.title or ''} {getattr(media, 'channel_name', '') or ''}"
                 )
-                text = _lang["play_media"].format(
-                    media.url,
-                    media.title,
-                    media.duration,
-                    media.user,
+                _mood_labels = {
+                    "sad": "🌧 Sad",
+                    "romantic": "💘 Romantic",
+                    "chill_lofi": "🌙 Chill / Lo-Fi",
+                    "party_upbeat": "⚡ Party / Upbeat",
+                    "neutral": "🎧 Balanced",
+                }
+                _title_html = (
+                    f"<a href='{media.url}'>{media.title}</a>"
+                    if media.url
+                    else f"<b>{media.title}</b>"
+                )
+                text = (
+                    '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>Now Playing</b>\n\n'
+                    "<blockquote>"
+                    f"🎶 <b>Track:</b> {_title_html}\n"
+                    f"⏱ <b>Duration:</b> <code>{media.duration}</code>\n"
+                    f"🎭 <b>Vibe:</b> {_mood_labels.get(_mood, '🎧 Balanced')}\n"
+                    f"👤 <b>Requested by:</b> {media.user}"
+                    "</blockquote>"
                 )
                 keyboard = buttons.controls(chat_id)
-                try:
-                    if _thumb:
-                        await message.edit_media(
-                            media=InputMediaPhoto(
-                                media=_thumb,
-                                caption=text,
-                            ),
-                            reply_markup=keyboard,
-                        )
-                    else:
-                        await message.edit_text(text, reply_markup=keyboard)
-                except (ChatSendMediaForbidden, ChatSendPhotosForbidden, MessageIdInvalid):
-                    if _thumb:
-                        sent = await app.send_photo(
-                            chat_id=chat_id,
-                            photo=_thumb,
-                            caption=text,
-                            reply_markup=keyboard,
-                        )
-                    else:
-                        sent = await app.send_message(
-                            chat_id=chat_id,
-                            text=text,
-                            reply_markup=keyboard,
-                        )
-                    media.message_id = sent.id
+                edited = await utils.safe_edit_message(
+                    message, text, reply_markup=keyboard
+                )
+                if not edited:
+                    sent = await utils.safe_send(
+                        chat_id, text, reply_markup=keyboard
+                    )
+                    if sent:
+                        media.message_id = sent.id
         except FileNotFoundError:
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             await utils.safe_edit_message(
                 message, _lang["error_no_file"].format(config.SUPPORT_CHAT)
             )
             await self.play_next(chat_id)
         except exceptions.NoActiveGroupCall:
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             await utils.safe_edit_message(message, _lang["error_no_audio"])
             await self.play_next(chat_id)
         except (ConnectionError, ConnectionNotFound, TelegramServerError):
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_tg_server"])
         except RTMPStreamingUnsupported:
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_rtmp"])
         except Exception as ex:
-            if thumb_task and not thumb_task.done():
-                thumb_task.cancel()
             logger.warning("Playback failed in %s: %s", chat_id, ex)
             await self.play_next(chat_id)
 

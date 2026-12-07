@@ -33,13 +33,13 @@ async def _controls(_, query: types.CallbackQuery):
         or user_id in await db.get_admins(chat_id)
     )
 
-    if action in ("pause", "resume", "stop", "loop", "shuffle", "autoplay", "replay", "force", "close") and not is_privileged:
+    if action in ("pause", "resume", "stop", "autoplay", "replay", "force", "close") and not is_privileged:
         return await utils.safe_answer_callback(
             query, query.lang["user_no_perms"], show_alert=True
         )
 
     if action == "close":
-        await utils.safe_answer_callback(query)
+        await utils.safe_answer_callback(query, "✖️ Closed")
         try:
             await query.message.delete()
         except Exception:
@@ -59,7 +59,7 @@ async def _controls(_, query: types.CallbackQuery):
             return
 
     if action == "status":
-        return await utils.safe_answer_callback(query)
+        return await utils.safe_answer_callback(query, "🎵 Active Voice Chat")
 
     if action == "like":
         media = queue.get_current(chat_id)
@@ -81,26 +81,11 @@ async def _controls(_, query: types.CallbackQuery):
             },
         )
         msg_txt = (
-            f"❤️ Saved '{media.title[:30]}' to your favorites!"
+            f"❤️ Saved '{media.title[:30]}' to favorites!"
             if added
             else f"💔 Removed '{media.title[:30]}' from favorites."
         )
         return await utils.safe_answer_callback(query, msg_txt, show_alert=True)
-
-    if action == "queue":
-        items = queue.get_queue(chat_id)
-        if not items:
-            return await utils.safe_answer_callback(
-                query, query.lang["not_playing"], show_alert=True
-            )
-        lines = [f"1. {items[0].title[:28]} ({items[0].duration}) ▶"]
-        for idx, item in enumerate(items[1:6], start=2):
-            lines.append(f"{idx}. {item.title[:28]} ({item.duration})")
-        if len(items) > 6:
-            lines.append(f"... +{len(items) - 6} more")
-        return await utils.safe_answer_callback(
-            query, "\n".join(lines)[:200], show_alert=True
-        )
 
     if action in ("skip", "voteskip") and (not is_privileged or action == "voteskip"):
         async with utils.get_chat_lock(chat_id):
@@ -133,7 +118,9 @@ async def _controls(_, query: types.CallbackQuery):
                         chat_id, status=f"🗳 Skip Vote: {current}/{required}"
                     ),
                 )
-            await utils.safe_answer_callback(query)
+            await utils.safe_answer_callback(
+                query, f"⏭ Vote skip passed ({current}/{required})!"
+            )
             await anon.play_next(chat_id)
             await utils.safe_send(
                 chat_id,
@@ -145,19 +132,22 @@ async def _controls(_, query: types.CallbackQuery):
                 pass
             return
 
-    await utils.safe_answer_callback(query)
-
     async with utils.get_chat_lock(chat_id):
         if not await db.get_call(chat_id):
-            return
+            return await utils.safe_answer_callback(
+                query, query.lang["not_playing"], show_alert=True
+            )
 
         status = None
         reply = None
 
         if action == "pause":
             if not await db.playing(chat_id):
-                return
+                return await utils.safe_answer_callback(
+                    query, query.lang["play_already_paused"], show_alert=True
+                )
             await anon.pause(chat_id)
+            await utils.safe_answer_callback(query, "II Playback paused")
             if qaction:
                 return await utils.safe_edit_reply_markup(
                     chat_id=query.message.chat.id,
@@ -169,8 +159,11 @@ async def _controls(_, query: types.CallbackQuery):
 
         elif action == "resume":
             if await db.playing(chat_id):
-                return
+                return await utils.safe_answer_callback(
+                    query, query.lang["play_not_paused"], show_alert=True
+                )
             await anon.resume(chat_id)
+            await utils.safe_answer_callback(query, "▷ Playback resumed")
             if qaction:
                 return await utils.safe_edit_reply_markup(
                     chat_id=query.message.chat.id,
@@ -180,29 +173,10 @@ async def _controls(_, query: types.CallbackQuery):
             reply = query.lang["play_resumed"].format(user)
 
         elif action == "skip":
+            await utils.safe_answer_callback(query, "‣‣I Skipped to next track")
             await anon.play_next(chat_id)
             status = query.lang["skipped"]
             reply = query.lang["play_skipped"].format(user)
-
-        elif action == "loop":
-            curr_loop = await db.get_loop(chat_id)
-            next_loop = 1 if curr_loop == 0 else (3 if curr_loop == 1 else 0)
-            await db.set_loop(chat_id, next_loop)
-            status = f"🔁 Loop: {next_loop}x" if next_loop else "🔁 Loop: Off"
-            reply = (
-                f"🔁 Loop set to <b>{next_loop}x</b> by {user}"
-                if next_loop
-                else f"🔁 Loop disabled by {user}"
-            )
-
-        elif action == "shuffle":
-            count = queue.shuffle(chat_id)
-            status = f"🔀 Shuffled {count}" if count >= 2 else "🔀 Queue < 2"
-            reply = (
-                f"🔀 Shuffled <b>{count}</b> upcoming tracks by {user}"
-                if count >= 2
-                else f"🔀 Not enough upcoming tracks to shuffle ({user})"
-            )
 
         elif action == "autoplay":
             enabled = not await db.get_autoplay(chat_id)
@@ -213,16 +187,21 @@ async def _controls(_, query: types.CallbackQuery):
                 if curr_media := queue.get_current(chat_id):
                     anon.schedule_autoplay_prefetch(chat_id, curr_media)
             state_label = "ON" if enabled else "OFF"
+            await utils.safe_answer_callback(query, f"✨ Autoplay: {state_label}")
             status = f"✨ Autoplay: {state_label}"
             reply = f"✨ Autoplay turned <b>{state_label}</b> by {user}"
 
         elif action == "force":
             pos, media = queue.check_item(chat_id, args[3])
             if not media or pos == -1:
+                await utils.safe_answer_callback(
+                    query, query.lang["play_expired"], show_alert=True
+                )
                 return await utils.safe_edit_message(
                     query.message, query.lang["play_expired"]
                 )
 
+            await utils.safe_answer_callback(query, "▶ Playing queued track now")
             m_id = queue.get_current(chat_id).message_id
             queue.force_add(chat_id, media, remove=pos)
             try:
@@ -235,11 +214,12 @@ async def _controls(_, query: types.CallbackQuery):
 
             msg = await app.send_message(chat_id=chat_id, text=query.lang["play_next"])
             if not media.file_path:
-                media.file_path = await yt.download(media.id, video=media.video)
+                media.file_path = await anon.resolve_playable_path(media)
             media.message_id = msg.id
             return await anon.play_media(chat_id, msg, media)
 
         elif action == "replay":
+            await utils.safe_answer_callback(query, "🔁 Replaying from 00:00")
             media = queue.get_current(chat_id)
             media.user = user
             await anon.replay(chat_id)
@@ -247,9 +227,13 @@ async def _controls(_, query: types.CallbackQuery):
             reply = query.lang["play_replayed"].format(user)
 
         elif action == "stop":
+            await utils.safe_answer_callback(query, "▢ Playback stopped")
             await anon.stop(chat_id)
             status = query.lang["stopped"]
             reply = query.lang["play_stopped"].format(user)
+
+        else:
+            await utils.safe_answer_callback(query)
 
         try:
             if action in ["skip", "replay", "stop"]:

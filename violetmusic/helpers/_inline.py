@@ -39,17 +39,14 @@ class Inline:
                     self.ikb(text="▷", callback_data=f"controls resume {chat_id}"),
                     self.ikb(text="II", callback_data=f"controls pause {chat_id}"),
                     self.ikb(text="‣‣I", callback_data=f"controls skip {chat_id}"),
-                    self.ikb(text="❤️", callback_data=f"controls like {chat_id}"),
                     self.ikb(text="▢", callback_data=f"controls stop {chat_id}"),
                 ]
             )
             keyboard.append(
                 [
-                    self.ikb(text="🔁 Loop", callback_data=f"controls loop {chat_id}"),
-                    self.ikb(text="🔀 Shuffle", callback_data=f"controls shuffle {chat_id}"),
+                    self.ikb(text="❤️ Favorite", callback_data=f"controls like {chat_id}"),
+                    self.ikb(text="🔁 Replay", callback_data=f"controls replay {chat_id}"),
                     self.ikb(text="✨ Autoplay", callback_data=f"controls autoplay {chat_id}"),
-                    self.ikb(text="📑 Queue", callback_data=f"controls queue {chat_id}"),
-                    self.ikb(text="✖️", callback_data=f"controls close {chat_id}"),
                 ]
             )
         return self.ikm(keyboard)

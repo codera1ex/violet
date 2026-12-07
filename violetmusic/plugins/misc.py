@@ -114,36 +114,11 @@ async def update_timer(length=10):
                 continue
             try:
                 media = queue.get_current(chat_id)
-                duration, message_id = media.duration_sec, media.message_id
-                if not duration or not message_id or not media.time:
+                if not media or not media.duration_sec or not media.time:
                     continue
-                played = media.time
-                remaining = duration - played
-                pos = min(int((played / duration) * length), length - 1)
-                timer = "—" * pos + "◉" + "—" * (length - pos - 1)
-
+                remaining = media.duration_sec - media.time
                 if remaining <= 30:
-                    _schedule_prefetch(chat_id, lookahead=2)
-
-                if remaining < 10:
-                    remove = True
-                else:
-                    if config.THUMB_GEN:
-                        timer = f"{time.strftime('%M:%S', time.gmtime(played))} | {timer} | -{time.strftime('%M:%S', time.gmtime(remaining))}"
-                    else:
-                        timer = None
-                    remove = False
-
-                if not timer and not remove:
-                    continue
-
-                await utils.safe_edit_reply_markup(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    reply_markup=buttons.controls(
-                        chat_id=chat_id, timer=timer, remove=remove
-                    ),
-                )
+                    schedule_prefetch(chat_id, lookahead=2)
             except asyncio.CancelledError:
                 raise
             except Exception:

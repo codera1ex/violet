@@ -17,10 +17,15 @@ from violetmusic.plugins import all_modules
 @app.on_message(filters.command(["stats"]) & filters.group & ~app.bl_users)
 @lang.language()
 async def _stats(_, m: types.Message):
-    sent = await m.reply_photo(
-        photo=config.PING_IMG,
-        caption=m.lang["stats_fetching"],
-    )
+    try:
+        sent = await m.reply_photo(
+            photo=config.PING_IMG,
+            caption=m.lang["stats_fetching"],
+        )
+        is_photo = True
+    except Exception:
+        sent = await m.reply_text(m.lang["stats_fetching"])
+        is_photo = False
 
     pid = os.getpid()
     _utext = m.lang["stats_user"].format(
@@ -49,4 +54,7 @@ async def _stats(_, m: types.Message):
             __version__,
             pytgver,
         )
-    await sent.edit_caption(_utext)
+    if is_photo:
+        await sent.edit_caption(_utext)
+    else:
+        await sent.edit_text(_utext)
