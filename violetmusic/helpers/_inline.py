@@ -198,7 +198,7 @@ class Inline:
             ],
             [
                 self.ikb(text=_sans("🎛 𝖢𝗈𝗆𝗆𝖺𝗇𝖽"), callback_data="ui help main start"),
-                self.ikb(text=_sans("👤 𝖮𝗐𝗇𝖾𝗋"), url=f"https://t.me/m/N9VGxc5OMjdl"),
+                self.ikb(text=_sans("👤 𝖮𝗐𝗇𝖾𝗋"), url=config.OWNER_URL),
             ],
         ]
         bottom_row = []
