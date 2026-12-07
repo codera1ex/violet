@@ -114,6 +114,9 @@ async def play_hndlr(
                         chat_id=m.chat.id,
                         text=m.lang["playlist_queued"].format(len(tracks)) + added,
                     )
+                from violetmusic.plugins.misc import schedule_prefetch
+
+                schedule_prefetch(m.chat.id, lookahead=2)
                 return
 
         if not file.file_path:
@@ -132,3 +135,6 @@ async def play_hndlr(
             chat_id=m.chat.id,
             text=m.lang["playlist_queued"].format(len(tracks)) + added,
         )
+        from violetmusic.plugins.misc import schedule_prefetch
+
+        schedule_prefetch(m.chat.id, lookahead=2)

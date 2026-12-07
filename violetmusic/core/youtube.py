@@ -29,6 +29,7 @@ class YouTube:
         self.cookie_dir = "violetmusic/cookies"
         self.warned = False
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
+        self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._search_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._cache_ttl = 3600
         self._cache_max = 512
@@ -153,31 +154,103 @@ class YouTube:
                 return candidate
         return None
 
+    def _probe_audio_sync(self, source_path: str) -> tuple[str, int, int] | None:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels",
+            "-of",
+            "csv=p=0",
+            source_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not proc.stdout:
+                return None
+            parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) < 3:
+                return None
+            return parts[0].lower(), int(parts[1]), int(parts[2])
+        except Exception:
+            return None
+
     def _extract_audio_sync(self, source_path: str, video_id: str) -> str | None:
         from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR
 
         CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
         out_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
         tmp_path = CACHE_AUDIO_DIR / f"{video_id}.tmp.opus"
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            source_path,
-            "-vn",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "128k",
-            str(tmp_path),
-        ]
+
+        probe = self._probe_audio_sync(source_path)
+        can_stream_copy = (
+            not config.AUDIO_PEAK_PROTECT
+            and probe is not None
+            and probe[0] == "opus"
+            and probe[1] == config.AUDIO_SAMPLE_RATE
+            and probe[2] == config.AUDIO_CHANNELS
+        )
+
+        if can_stream_copy:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                source_path,
+                "-vn",
+                "-c:a",
+                "copy",
+                str(tmp_path),
+            ]
+        else:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-threads",
+                "0",
+                "-i",
+                source_path,
+                "-vn",
+                "-ar",
+                str(config.AUDIO_SAMPLE_RATE),
+                "-ac",
+                str(config.AUDIO_CHANNELS),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                config.AUDIO_BITRATE,
+                "-vbr",
+                "on",
+                "-compression_level",
+                "5",
+                "-application",
+                "audio",
+            ]
+            if config.AUDIO_PEAK_PROTECT:
+                cmd.extend(["-af", "alimiter=limit=0.95:attack=5:release=50"])
+            cmd.append(str(tmp_path))
+
+        extracted_ok = False
         try:
-            proc = subprocess.run(cmd, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
                 os.replace(tmp_path, out_path)
+                extracted_ok = True
                 return str(out_path)
+            if proc.stderr:
+                logger.warning(
+                    "FFmpeg audio extraction failed for %s (code %s): %s",
+                    video_id,
+                    proc.returncode,
+                    proc.stderr.strip(),
+                )
         except Exception as ex:
             logger.warning("FFmpeg audio extraction failed for %s: %s", video_id, ex)
         finally:
@@ -186,7 +259,29 @@ class YouTube:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+            if extracted_ok:
+                try:
+                    if Path(source_path).resolve().parent != CACHE_AUDIO_DIR.resolve():
+                        os.remove(source_path)
+                except OSError:
+                    pass
         return None
+
+    async def _extract_audio(self, source_path: str, video_id: str) -> str | None:
+        task = self._inflight_extractions.get(video_id)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                asyncio.to_thread(self._extract_audio_sync, source_path, video_id)
+            )
+            self._inflight_extractions[video_id] = task
+            task.add_done_callback(
+                lambda done_task, vid=video_id: (
+                    self._inflight_extractions.pop(vid, None)
+                    if self._inflight_extractions.get(vid) is done_task
+                    else None
+                )
+            )
+        return await asyncio.shield(task)
 
     async def download(self, video_id: str, video: bool = False) -> str | None:
         if not video:
@@ -240,6 +335,12 @@ class YouTube:
                 "outtmpl": "downloads/%(id)s.%(ext)s",
                 "quiet": True,
                 "noplaylist": True,
+                "nopart": True,
+                "updatetime": False,
+                "socket_timeout": 10,
+                "retries": 2,
+                "fragment_retries": 2,
+                "concurrent_fragment_downloads": 4,
                 "geo_bypass": True,
                 "no_warnings": True,
                 "overwrites": False,
@@ -256,7 +357,7 @@ class YouTube:
             else:
                 ydl_opts = {
                     **base_opts,
-                    "format": "bestaudio[ext=webm][acodec=opus]/bestaudio",
+                    "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
                 }
 
             def _download():
@@ -279,17 +380,16 @@ class YouTube:
         if not source_path or video:
             return source_path
 
-        extracted = await asyncio.to_thread(self._extract_audio_sync, source_path, video_id)
+        extracted = await self._extract_audio(source_path, video_id)
         if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
-            try:
-                if Path(source_path).resolve().parent != CACHE_AUDIO_DIR.resolve():
-                    os.remove(source_path)
-            except OSError:
-                pass
-            await put_cached_audio(f"{video_id}:audio", video_id, extracted, ttl_days=7)
+            await put_cached_audio(
+                f"{video_id}:audio",
+                video_id,
+                extracted,
+                ttl_days=config.CACHE_TTL_DAYS,
+            )
             return extracted
 
         if os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
-            await put_cached_audio(f"{video_id}:audio", video_id, source_path, ttl_days=7)
             return source_path
         return None

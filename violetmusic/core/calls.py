@@ -118,6 +118,9 @@ class TgCall(PyTgCalls):
             if not seek_time:
                 media.time = 1
                 await db.add_call(chat_id)
+                from violetmusic.plugins.misc import schedule_prefetch
+
+                schedule_prefetch(chat_id, lookahead=2)
                 text = _lang["play_media"].format(
                     media.url,
                     media.title,

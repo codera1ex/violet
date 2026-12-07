@@ -1,22 +1,22 @@
 # Licensed under the MIT License.
 # Violet Music
 
-
+import asyncio
+import sqlite3
+import threading
+from pathlib import Path
 from random import randint
 from time import time
-
-from pymongo import AsyncMongoClient
 
 from violetmusic import config, logger, userbot
 
 
-class MongoDB:
+class Database:
     def __init__(self):
-        """
-        Initialize the MongoDB connection.
-        """
-        self.mongo = AsyncMongoClient(config.MONGO_URL, serverSelectionTimeoutMS=12500)
-        self.db = self.mongo.VioletMusic
+        """Initialize the local SQLite database configuration and in-memory caches."""
+        self._db_path = Path(config.SQLITE_PATH)
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
 
         self.admin_list = {}
         self.active_calls = {}
@@ -25,48 +25,110 @@ class MongoDB:
         self.cmd_delete = []
         self.loop = {}
         self.notified = []
-        self.cache = self.db.cache
         self.logger = False
 
         self.assistant = {}
-        self.assistantdb = self.db.assistant
-
         self.auth = {}
-        self.authdb = self.db.auth
-
         self.chats = []
-        self.chatsdb = self.db.chats
-
         self.lang = {}
-        self.langdb = self.db.lang
-
         self.users = []
-        self.usersdb = self.db.users
 
-        self.media_cache = self.db.media_cache
+    def _connect_sync(self) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS chats (
+                    chat_id INTEGER PRIMARY KEY,
+                    cmd_delete INTEGER NOT NULL DEFAULT 0,
+                    admin_play INTEGER NOT NULL DEFAULT 0,
+                    lang TEXT
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS auth_users (
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS assistants (
+                    chat_id INTEGER PRIMARY KEY,
+                    num INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sudoers (
+                    user_id INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS blacklisted (
+                    target_id INTEGER PRIMARY KEY,
+                    is_chat INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_blacklisted_is_chat
+                    ON blacklisted (is_chat);
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS media_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    video_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    last_accessed_at REAL NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_media_cache_expires_at
+                    ON media_cache (expires_at);
+                """
+            )
+            conn.commit()
+            self._conn = conn
+
+    def _close_sync(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.Error:
+                    pass
+                self._conn.close()
+                self._conn = None
+
+    async def _run(self, fn, *args):
+        def _locked():
+            with self._lock:
+                if self._conn is None:
+                    raise RuntimeError("SQLite database is not connected.")
+                return fn(self._conn, *args)
+
+        return await asyncio.to_thread(_locked)
 
     async def connect(self) -> None:
-        """Check if we can connect to the database.
-
-        Raises:
-            SystemExit: If the connection to the database fails.
-        """
+        """Open the SQLite WAL database and load initial caches."""
         try:
             start = time()
-            await self.mongo.admin.command("ping")
-            logger.info(f"Database connection successful. ({time() - start:.2f}s)")
-            await self.media_cache.create_index("cache_key", unique=True)
-            await self.media_cache.create_index("expires_at")
+            await asyncio.to_thread(self._connect_sync)
+            logger.info(
+                f"SQLite WAL database ready at {self._db_path} ({time() - start:.2f}s)"
+            )
             await self.load_cache()
         except Exception as e:
-            raise SystemExit(f"Database connection failed: {type(e).__name__}") from e
+            raise SystemExit(f"Database connection failed: {type(e).__name__}: {e}") from e
 
     async def close(self) -> None:
-        """Close the connection to the database."""
-        await self.mongo.close()
+        """Close the SQLite database connection."""
+        await asyncio.to_thread(self._close_sync)
         logger.info("Database connection closed.")
 
-    # CACHE
+    # RUNTIME CALL CACHE
     async def get_call(self, chat_id: int) -> bool:
         return chat_id in self.active_calls
 
@@ -97,8 +159,13 @@ class MongoDB:
     # AUTH METHODS
     async def _get_auth(self, chat_id: int) -> set[int]:
         if chat_id not in self.auth:
-            doc = await self.authdb.find_one({"_id": chat_id}) or {}
-            self.auth[chat_id] = set(doc.get("user_ids", []))
+            def _q(conn: sqlite3.Connection, cid: int):
+                rows = conn.execute(
+                    "SELECT user_id FROM auth_users WHERE chat_id = ?", (cid,)
+                ).fetchall()
+                return {row["user_id"] for row in rows}
+
+            self.auth[chat_id] = await self._run(_q, chat_id)
         return self.auth[chat_id]
 
     async def is_auth(self, chat_id: int, user_id: int) -> bool:
@@ -108,26 +175,42 @@ class MongoDB:
         users = await self._get_auth(chat_id)
         if user_id not in users:
             users.add(user_id)
-            await self.authdb.update_one(
-                {"_id": chat_id}, {"$addToSet": {"user_ids": user_id}}, upsert=True
-            )
+            def _q(conn: sqlite3.Connection, cid: int, uid: int):
+                conn.execute(
+                    "INSERT OR IGNORE INTO auth_users (chat_id, user_id) VALUES (?, ?)",
+                    (cid, uid),
+                )
+                conn.commit()
+
+            await self._run(_q, chat_id, user_id)
 
     async def rm_auth(self, chat_id: int, user_id: int) -> None:
         users = await self._get_auth(chat_id)
         if user_id in users:
             users.discard(user_id)
-            await self.authdb.update_one(
-                {"_id": chat_id}, {"$pull": {"user_ids": user_id}}
-            )
+            def _q(conn: sqlite3.Connection, cid: int, uid: int):
+                conn.execute(
+                    "DELETE FROM auth_users WHERE chat_id = ? AND user_id = ?",
+                    (cid, uid),
+                )
+                conn.commit()
+
+            await self._run(_q, chat_id, user_id)
 
     # ASSISTANT METHODS
     async def set_assistant(self, chat_id: int) -> int:
         num = randint(1, len(userbot.clients))
-        await self.assistantdb.update_one(
-            {"_id": chat_id},
-            {"$set": {"num": num}},
-            upsert=True,
-        )
+        def _q(conn: sqlite3.Connection, cid: int, n: int):
+            conn.execute(
+                """
+                INSERT INTO assistants (chat_id, num) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET num = excluded.num
+                """,
+                (cid, n),
+            )
+            conn.commit()
+
+        await self._run(_q, chat_id, num)
         self.assistant[chat_id] = num
         return num
 
@@ -135,8 +218,15 @@ class MongoDB:
         from violetmusic import anon
 
         if chat_id not in self.assistant:
-            doc = await self.assistantdb.find_one({"_id": chat_id})
-            num = doc["num"] if doc else await self.set_assistant(chat_id)
+            def _q(conn: sqlite3.Connection, cid: int):
+                row = conn.execute(
+                    "SELECT num FROM assistants WHERE chat_id = ?", (cid,)
+                ).fetchone()
+                return row["num"] if row else None
+
+            num = await self._run(_q, chat_id)
+            if num is None or num > len(anon.clients):
+                num = await self.set_assistant(chat_id)
             self.assistant[chat_id] = num
 
         return anon.clients[self.assistant[chat_id] - 1]
@@ -149,36 +239,52 @@ class MongoDB:
         )
 
     # BLACKLIST METHODS
-    async def add_blacklist(self, chat_id: int) -> None:
-        if str(chat_id).startswith("-"):
-            self.blacklisted.append(chat_id)
-            return await self.cache.update_one(
-                {"_id": "bl_chats"}, {"$addToSet": {"chat_ids": chat_id}}, upsert=True
-            )
-        await self.cache.update_one(
-            {"_id": "bl_users"}, {"$addToSet": {"user_ids": chat_id}}, upsert=True
-        )
+    async def add_blacklist(self, target_id: int) -> None:
+        is_chat = 1 if str(target_id).startswith("-") else 0
+        if is_chat and target_id not in self.blacklisted:
+            self.blacklisted.append(target_id)
 
-    async def del_blacklist(self, chat_id: int) -> None:
-        if str(chat_id).startswith("-"):
-            self.blacklisted.remove(chat_id)
-            return await self.cache.update_one(
-                {"_id": "bl_chats"},
-                {"$pull": {"chat_ids": chat_id}},
+        def _q(conn: sqlite3.Connection, tid: int, chat_flag: int):
+            conn.execute(
+                """
+                INSERT INTO blacklisted (target_id, is_chat) VALUES (?, ?)
+                ON CONFLICT(target_id) DO UPDATE SET is_chat = excluded.is_chat
+                """,
+                (tid, chat_flag),
             )
-        await self.cache.update_one(
-            {"_id": "bl_users"},
-            {"$pull": {"user_ids": chat_id}},
-        )
+            conn.commit()
+
+        await self._run(_q, target_id, is_chat)
+
+    async def del_blacklist(self, target_id: int) -> None:
+        if str(target_id).startswith("-") and target_id in self.blacklisted:
+            self.blacklisted.remove(target_id)
+
+        def _q(conn: sqlite3.Connection, tid: int):
+            conn.execute("DELETE FROM blacklisted WHERE target_id = ?", (tid,))
+            conn.commit()
+
+        await self._run(_q, target_id)
 
     async def get_blacklisted(self, chat: bool = False) -> list[int]:
         if chat:
             if not self.blacklisted:
-                doc = await self.cache.find_one({"_id": "bl_chats"})
-                self.blacklisted.extend(doc.get("chat_ids", []) if doc else [])
+                def _q(conn: sqlite3.Connection):
+                    rows = conn.execute(
+                        "SELECT target_id FROM blacklisted WHERE is_chat = 1"
+                    ).fetchall()
+                    return [row["target_id"] for row in rows]
+
+                self.blacklisted.extend(await self._run(_q))
             return self.blacklisted
-        doc = await self.cache.find_one({"_id": "bl_users"})
-        return doc.get("user_ids", []) if doc else []
+
+        def _q(conn: sqlite3.Connection):
+            rows = conn.execute(
+                "SELECT target_id FROM blacklisted WHERE is_chat = 0"
+            ).fetchall()
+            return [row["target_id"] for row in rows]
+
+        return await self._run(_q)
 
     # CHAT METHODS
     async def is_chat(self, chat_id: int) -> bool:
@@ -187,50 +293,87 @@ class MongoDB:
     async def add_chat(self, chat_id: int) -> None:
         if not await self.is_chat(chat_id):
             self.chats.append(chat_id)
-            await self.chatsdb.insert_one({"_id": chat_id})
+            def _q(conn: sqlite3.Connection, cid: int):
+                conn.execute(
+                    "INSERT OR IGNORE INTO chats (chat_id) VALUES (?)", (cid,)
+                )
+                conn.commit()
+
+            await self._run(_q, chat_id)
 
     async def rm_chat(self, chat_id: int) -> None:
         if await self.is_chat(chat_id):
             self.chats.remove(chat_id)
-            await self.chatsdb.delete_one({"_id": chat_id})
+            def _q(conn: sqlite3.Connection, cid: int):
+                conn.execute("DELETE FROM chats WHERE chat_id = ?", (cid,))
+                conn.commit()
+
+            await self._run(_q, chat_id)
 
     async def get_chats(self) -> list:
         if not self.chats:
-            self.chats.extend([chat["_id"] async for chat in self.chatsdb.find()])
+            def _q(conn: sqlite3.Connection):
+                rows = conn.execute("SELECT chat_id FROM chats").fetchall()
+                return [row["chat_id"] for row in rows]
+
+            self.chats.extend(await self._run(_q))
         return self.chats
 
     # COMMAND DELETE
     async def get_cmd_delete(self, chat_id: int) -> bool:
         if chat_id not in self.cmd_delete:
-            doc = await self.chatsdb.find_one({"_id": chat_id})
-            if doc and doc.get("cmd_delete"):
+            def _q(conn: sqlite3.Connection, cid: int):
+                row = conn.execute(
+                    "SELECT cmd_delete FROM chats WHERE chat_id = ?", (cid,)
+                ).fetchone()
+                return bool(row and row["cmd_delete"])
+
+            if await self._run(_q, chat_id):
                 self.cmd_delete.append(chat_id)
         return chat_id in self.cmd_delete
 
     async def set_cmd_delete(self, chat_id: int, delete: bool = False) -> None:
-        if delete:
+        if delete and chat_id not in self.cmd_delete:
             self.cmd_delete.append(chat_id)
-        else:
+        elif not delete and chat_id in self.cmd_delete:
             self.cmd_delete.remove(chat_id)
-        await self.chatsdb.update_one(
-            {"_id": chat_id},
-            {"$set": {"cmd_delete": delete}},
-            upsert=True,
-        )
+
+        def _q(conn: sqlite3.Connection, cid: int, flag: int):
+            conn.execute(
+                """
+                INSERT INTO chats (chat_id, cmd_delete) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET cmd_delete = excluded.cmd_delete
+                """,
+                (cid, flag),
+            )
+            conn.commit()
+
+        await self._run(_q, chat_id, int(delete))
 
     # LANGUAGE METHODS
     async def set_lang(self, chat_id: int, lang_code: str):
-        await self.langdb.update_one(
-            {"_id": chat_id},
-            {"$set": {"lang": lang_code}},
-            upsert=True,
-        )
+        def _q(conn: sqlite3.Connection, cid: int, code: str):
+            conn.execute(
+                """
+                INSERT INTO chats (chat_id, lang) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET lang = excluded.lang
+                """,
+                (cid, code),
+            )
+            conn.commit()
+
+        await self._run(_q, chat_id, lang_code)
         self.lang[chat_id] = lang_code
 
     async def get_lang(self, chat_id: int) -> str:
         if chat_id not in self.lang:
-            doc = await self.langdb.find_one({"_id": chat_id})
-            self.lang[chat_id] = doc["lang"] if doc else config.LANG_CODE
+            def _q(conn: sqlite3.Connection, cid: int):
+                row = conn.execute(
+                    "SELECT lang FROM chats WHERE chat_id = ?", (cid,)
+                ).fetchone()
+                return row["lang"] if row and row["lang"] else config.LANG_CODE
+
+            self.lang[chat_id] = await self._run(_q, chat_id)
         return self.lang[chat_id]
 
     # LOGGER METHODS
@@ -238,52 +381,83 @@ class MongoDB:
         return self.logger
 
     async def get_logger(self) -> bool:
-        doc = await self.cache.find_one({"_id": "logger"})
-        if doc:
-            self.logger = doc["status"]
+        def _q(conn: sqlite3.Connection):
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", ("logger",)
+            ).fetchone()
+            return row["value"] == "1" if row else False
+
+        self.logger = await self._run(_q)
         return self.logger
 
     async def set_logger(self, status: bool) -> None:
         self.logger = status
-        await self.cache.update_one(
-            {"_id": "logger"},
-            {"$set": {"status": status}},
-            upsert=True,
-        )
+        def _q(conn: sqlite3.Connection, val: str):
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("logger", val),
+            )
+            conn.commit()
+
+        await self._run(_q, "1" if status else "0")
 
     # PLAY MODE METHODS
     async def get_play_mode(self, chat_id: int) -> bool:
         if chat_id not in self.admin_play:
-            doc = await self.chatsdb.find_one({"_id": chat_id})
-            if doc and doc.get("admin_play"):
+            def _q(conn: sqlite3.Connection, cid: int):
+                row = conn.execute(
+                    "SELECT admin_play FROM chats WHERE chat_id = ?", (cid,)
+                ).fetchone()
+                return bool(row and row["admin_play"])
+
+            if await self._run(_q, chat_id):
                 self.admin_play.append(chat_id)
         return chat_id in self.admin_play
 
     async def set_play_mode(self, chat_id: int, remove: bool = False) -> None:
         if remove and chat_id in self.admin_play:
             self.admin_play.remove(chat_id)
-        else:
+        elif not remove and chat_id not in self.admin_play:
             self.admin_play.append(chat_id)
-        await self.chatsdb.update_one(
-            {"_id": chat_id},
-            {"$set": {"admin_play": not remove}},
-            upsert=True,
-        )
+
+        def _q(conn: sqlite3.Connection, cid: int, flag: int):
+            conn.execute(
+                """
+                INSERT INTO chats (chat_id, admin_play) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET admin_play = excluded.admin_play
+                """,
+                (cid, flag),
+            )
+            conn.commit()
+
+        await self._run(_q, chat_id, int(not remove))
 
     # SUDO METHODS
     async def add_sudo(self, user_id: int) -> None:
-        await self.cache.update_one(
-            {"_id": "sudoers"}, {"$addToSet": {"user_ids": user_id}}, upsert=True
-        )
+        def _q(conn: sqlite3.Connection, uid: int):
+            conn.execute(
+                "INSERT OR IGNORE INTO sudoers (user_id) VALUES (?)", (uid,)
+            )
+            conn.commit()
+
+        await self._run(_q, user_id)
 
     async def del_sudo(self, user_id: int) -> None:
-        await self.cache.update_one(
-            {"_id": "sudoers"}, {"$pull": {"user_ids": user_id}}
-        )
+        def _q(conn: sqlite3.Connection, uid: int):
+            conn.execute("DELETE FROM sudoers WHERE user_id = ?", (uid,))
+            conn.commit()
+
+        await self._run(_q, user_id)
 
     async def get_sudoers(self) -> list[int]:
-        doc = await self.cache.find_one({"_id": "sudoers"})
-        return doc.get("user_ids", []) if doc else []
+        def _q(conn: sqlite3.Connection):
+            rows = conn.execute("SELECT user_id FROM sudoers").fetchall()
+            return [row["user_id"] for row in rows]
+
+        return await self._run(_q)
 
     # USER METHODS
     async def is_user(self, user_id: int) -> bool:
@@ -292,70 +466,138 @@ class MongoDB:
     async def add_user(self, user_id: int) -> None:
         if not await self.is_user(user_id):
             self.users.append(user_id)
-            await self.usersdb.insert_one({"_id": user_id})
+            def _q(conn: sqlite3.Connection, uid: int):
+                conn.execute(
+                    "INSERT OR IGNORE INTO users (user_id) VALUES (?)", (uid,)
+                )
+                conn.commit()
+
+            await self._run(_q, user_id)
 
     async def rm_user(self, user_id: int) -> None:
         if await self.is_user(user_id):
             self.users.remove(user_id)
-            await self.usersdb.delete_one({"_id": user_id})
+            def _q(conn: sqlite3.Connection, uid: int):
+                conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
+                conn.commit()
+
+            await self._run(_q, user_id)
 
     async def get_users(self) -> list:
         if not self.users:
-            self.users.extend([user["_id"] async for user in self.usersdb.find()])
+            def _q(conn: sqlite3.Connection):
+                rows = conn.execute("SELECT user_id FROM users").fetchall()
+                return [row["user_id"] for row in rows]
+
+            self.users.extend(await self._run(_q))
         return self.users
 
+    # MEDIA CACHE METHODS (7-DAY TTL STORE)
+    async def get_media_cache(self, cache_key: str) -> dict | None:
+        def _q(conn: sqlite3.Connection, key: str):
+            row = conn.execute(
+                """
+                SELECT cache_key, video_id, file_path, file_size,
+                       created_at, expires_at, last_accessed_at, hit_count
+                FROM media_cache
+                WHERE cache_key = ?
+                """,
+                (key,),
+            ).fetchone()
+            return dict(row) if row else None
 
-    async def migrate_coll(self) -> None:
-        logger.info("Migrating users and chats from old collections...")
+        return await self._run(_q, cache_key)
 
-        users, musers, mchats = [], [], []
-        seen_chats, seen_users = set(), set()
-        users.extend([user async for user in self.usersdb.find()])
-        users.extend([user async for user in self.db.tgusersdb.find()])
+    async def touch_media_cache(self, cache_key: str, last_accessed_at: float) -> None:
+        def _q(conn: sqlite3.Connection, key: str, ts: float):
+            conn.execute(
+                """
+                UPDATE media_cache
+                SET last_accessed_at = ?, hit_count = hit_count + 1
+                WHERE cache_key = ?
+                """,
+                (ts, key),
+            )
+            conn.commit()
 
-        for user in users:
-            _id = user.get("_id")
-            if isinstance(_id, int):
-                user_id = _id
-            else:
-                user_id = int(user.get("user_id"))
+        await self._run(_q, cache_key, last_accessed_at)
 
-            if user_id in seen_users:
-                continue
-            seen_users.add(user_id)
-            musers.append({"_id": user_id})
+    async def upsert_media_cache(
+        self,
+        cache_key: str,
+        video_id: str,
+        file_path: str,
+        file_size: int,
+        created_at: float,
+        expires_at: float,
+        last_accessed_at: float,
+    ) -> None:
+        def _q(
+            conn: sqlite3.Connection,
+            key: str,
+            vid: str,
+            fpath: str,
+            fsize: int,
+            c_at: float,
+            e_at: float,
+            la_at: float,
+        ):
+            conn.execute(
+                """
+                INSERT INTO media_cache (
+                    cache_key, video_id, file_path, file_size,
+                    created_at, expires_at, last_accessed_at, hit_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    file_path = excluded.file_path,
+                    file_size = excluded.file_size,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    last_accessed_at = excluded.last_accessed_at,
+                    hit_count = 0
+                """,
+                (key, vid, fpath, fsize, c_at, e_at, la_at),
+            )
+            conn.commit()
 
-        await self.usersdb.drop()
-        await self.db.tgusersdb.drop()
-        if musers:
-            await self.usersdb.insert_many(musers)
+        await self._run(
+            _q,
+            cache_key,
+            video_id,
+            file_path,
+            file_size,
+            created_at,
+            expires_at,
+            last_accessed_at,
+        )
 
-        async for chat in self.chatsdb.find():
-            _id = chat.get("_id")
-            if isinstance(_id, int):
-                chat_id = _id
-            else:
-                chat_id = int(chat.get("chat_id"))
+    async def delete_media_cache(self, cache_key: str) -> None:
+        def _q(conn: sqlite3.Connection, key: str):
+            conn.execute("DELETE FROM media_cache WHERE cache_key = ?", (key,))
+            conn.commit()
 
-            if chat_id in seen_chats:
-                continue
-            seen_chats.add(chat_id)
-            mchats.append({"_id": chat_id})
+        await self._run(_q, cache_key)
 
-        await self.chatsdb.drop()
-        if mchats:
-            await self.chatsdb.insert_many(mchats)
+    async def list_media_cache(self) -> list[dict]:
+        def _q(conn: sqlite3.Connection):
+            rows = conn.execute(
+                """
+                SELECT cache_key, video_id, file_path, file_size,
+                       created_at, expires_at, last_accessed_at, hit_count
+                FROM media_cache
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
 
-        await self.cache.insert_one({"_id": "migrated"})
-        logger.info("Migration completed successfully.")
+        return await self._run(_q)
 
     async def load_cache(self) -> None:
-        doc = await self.cache.find_one({"_id": "migrated"})
-        if not doc:
-            await self.migrate_coll()
-
         await self.get_chats()
         await self.get_users()
         await self.get_blacklisted(True)
         await self.get_logger()
         logger.info("Database cache loaded.")
+
+
+MongoDB = Database

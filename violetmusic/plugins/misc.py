@@ -9,6 +9,7 @@ from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, config, db, lang, logger, queue, tasks, userbot, yt
 from violetmusic.helpers import buttons, utils
+from violetmusic.helpers._media_cache import media_cache_cleanup_loop
 
 
 _prefetch_tasks: dict[int, asyncio.Task] = {}
@@ -42,7 +43,7 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 2) -> None:
         logger.debug("Prefetch loop error in %s: %s", chat_id, ex)
 
 
-def _schedule_prefetch(chat_id: int, lookahead: int = 2) -> None:
+def schedule_prefetch(chat_id: int, lookahead: int = 2) -> None:
     task = _prefetch_tasks.get(chat_id)
     if task is not None and not task.done():
         return
@@ -55,6 +56,9 @@ def _schedule_prefetch(chat_id: int, lookahead: int = 2) -> None:
             else None
         )
     )
+
+
+_schedule_prefetch = schedule_prefetch
 
 
 @app.on_message(filters.video_chat_started, group=19)
@@ -205,3 +209,4 @@ if config.AUTO_LEAVE:
     tasks.append(asyncio.create_task(auto_leave()))
 tasks.append(asyncio.create_task(track_time()))
 tasks.append(asyncio.create_task(update_timer()))
+tasks.append(asyncio.create_task(media_cache_cleanup_loop()))

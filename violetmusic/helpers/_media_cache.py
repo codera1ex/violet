@@ -1,47 +1,88 @@
+import asyncio
 import os
 import time
 from pathlib import Path
 
-from violetmusic import db, logger
+from violetmusic import config, db, logger
 
 CACHE_AUDIO_DIR = Path("downloads/cache_audio")
 
 
-def _safe_remove(file_path: str | Path) -> None:
+def _protected_db_names() -> set[str]:
+    db_name = Path(config.SQLITE_PATH).name
+    return {
+        ".gitkeep",
+        db_name,
+        f"{db_name}-wal",
+        f"{db_name}-shm",
+        f"{db_name}-journal",
+    }
+
+
+def _is_safe_cache_file(file_path: str | Path) -> bool:
     try:
+        cache_dir = CACHE_AUDIO_DIR.resolve()
         target = Path(file_path).resolve()
-        downloads_dir = Path("downloads").resolve()
-        if downloads_dir in target.parents and target.is_file():
+        if cache_dir not in target.parents:
+            return False
+        if target.name in _protected_db_names():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _safe_remove_sync(file_path: str | Path) -> bool:
+    try:
+        if not _is_safe_cache_file(file_path):
+            return False
+        target = Path(file_path).resolve()
+        if target.is_file():
             os.remove(target)
+            return True
     except OSError:
         pass
+    return False
+
+
+def _file_valid_sync(file_path: str) -> tuple[bool, int]:
+    if not _is_safe_cache_file(file_path):
+        return False, 0
+    try:
+        if os.path.isfile(file_path):
+            size = os.path.getsize(file_path)
+            return size > 0, size
+    except OSError:
+        pass
+    return False, 0
 
 
 async def get_valid_cached_audio(cache_key: str) -> str | None:
     try:
-        doc = await db.media_cache.find_one({"cache_key": cache_key})
+        row = await db.get_media_cache(cache_key)
     except Exception as ex:
         logger.debug("media_cache lookup failed for %s: %s", cache_key, ex)
         return None
 
-    if not doc:
+    if not row:
         return None
 
     now = time.time()
-    file_path = doc.get("file_path")
-    if (
-        doc.get("expires_at", 0) <= now
-        or not file_path
-        or not os.path.isfile(file_path)
-        or os.path.getsize(file_path) <= 0
-    ):
+    file_path = row.get("file_path") or ""
+    expired = now >= row.get("expires_at", 0)
+    valid_file, _ = await asyncio.to_thread(_file_valid_sync, file_path)
+
+    if expired or not valid_file:
+        if file_path:
+            await asyncio.to_thread(_safe_remove_sync, file_path)
+        try:
+            await db.delete_media_cache(cache_key)
+        except Exception:
+            pass
         return None
 
     try:
-        await db.media_cache.update_one(
-            {"cache_key": cache_key},
-            {"$set": {"last_used_at": now}},
-        )
+        await db.touch_media_cache(cache_key, now)
     except Exception:
         pass
     return file_path
@@ -51,24 +92,28 @@ async def put_cached_audio(
     cache_key: str,
     video_id: str,
     file_path: str,
-    ttl_days: int = 7,
+    ttl_days: int | None = None,
 ) -> None:
+    if not _is_safe_cache_file(file_path):
+        logger.warning("Refusing to cache file outside cache_audio dir: %s", file_path)
+        return
+
+    valid_file, file_size = await asyncio.to_thread(_file_valid_sync, file_path)
+    if not valid_file:
+        return
+
+    days = ttl_days if ttl_days is not None else config.CACHE_TTL_DAYS
     now = time.time()
-    expires_at = now + (ttl_days * 86400)
+    expires_at = now + (days * 86400)
     try:
-        await db.media_cache.update_one(
-            {"cache_key": cache_key},
-            {
-                "$set": {
-                    "cache_key": cache_key,
-                    "video_id": video_id,
-                    "file_path": file_path,
-                    "last_used_at": now,
-                    "expires_at": expires_at,
-                },
-                "$setOnInsert": {"created_at": now},
-            },
-            upsert=True,
+        await db.upsert_media_cache(
+            cache_key=cache_key,
+            video_id=video_id,
+            file_path=file_path,
+            file_size=file_size,
+            created_at=now,
+            expires_at=expires_at,
+            last_accessed_at=now,
         )
     except Exception as ex:
         logger.warning("media_cache upsert failed for %s: %s", cache_key, ex)
@@ -80,18 +125,17 @@ async def purge_expired_media_cache() -> int:
     active_paths: set[str] = set()
 
     try:
-        async for doc in db.media_cache.find({}):
-            file_path = doc.get("file_path")
-            expired = doc.get("expires_at", 0) <= now
-            missing = (
-                not file_path
-                or not os.path.isfile(file_path)
-                or os.path.getsize(file_path) <= 0
-            )
-            if expired or missing:
+        rows = await db.list_media_cache()
+        for row in rows:
+            cache_key = row["cache_key"]
+            file_path = row.get("file_path") or ""
+            expired = now >= row.get("expires_at", 0)
+            valid_file, _ = await asyncio.to_thread(_file_valid_sync, file_path)
+
+            if expired or not valid_file:
                 if file_path:
-                    _safe_remove(file_path)
-                await db.media_cache.delete_one({"_id": doc["_id"]})
+                    await asyncio.to_thread(_safe_remove_sync, file_path)
+                await db.delete_media_cache(cache_key)
                 removed += 1
             else:
                 try:
@@ -101,18 +145,36 @@ async def purge_expired_media_cache() -> int:
     except Exception as ex:
         logger.warning("media_cache purge failed: %s", ex)
 
-    if CACHE_AUDIO_DIR.is_dir():
+    def _purge_orphans_sync() -> int:
+        orphan_count = 0
+        if not CACHE_AUDIO_DIR.is_dir():
+            return 0
+        protected = _protected_db_names()
         for entry in CACHE_AUDIO_DIR.iterdir():
-            if entry.name == ".gitkeep":
+            if entry.name in protected:
                 continue
             try:
                 resolved = str(entry.resolve())
                 if entry.is_file() and resolved not in active_paths:
-                    _safe_remove(entry)
-                    removed += 1
+                    if _safe_remove_sync(entry):
+                        orphan_count += 1
             except OSError:
                 pass
+        return orphan_count
+
+    removed += await asyncio.to_thread(_purge_orphans_sync)
 
     if removed:
         logger.info("Purged %d expired/orphan media cache entry(s).", removed)
     return removed
+
+
+async def media_cache_cleanup_loop(interval: int = 3600) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await purge_expired_media_cache()
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            logger.debug("Periodic media_cache cleanup error: %s", ex)
