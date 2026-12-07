@@ -1,10 +1,22 @@
 import re
 from os import getenv
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 load_dotenv()
 
 _BITRATE_RE = re.compile(r"^(64|96|128|160|192|256|320)k$")
+_PROXY_SCHEMES = {"socks5", "socks5h", "http", "https"}
+
+
+def _normalize_proxy_url(raw: str | None) -> str | None:
+    value = (raw or "").strip()
+    if not value:
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme.lower() in _PROXY_SCHEMES and parsed.netloc:
+        return value
+    return None
 
 
 class Config:
@@ -41,6 +53,7 @@ class Config:
         self.API_URL = getenv("API_URL", None)
         self.VIDEO_API_URL = getenv("VIDEO_API_URL", None)
         self.API_KEY = getenv("API_KEY", None)
+        self.YTDLP_PROXY_URL = _normalize_proxy_url(getenv("YTDLP_PROXY_URL"))
 
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
         self.AUTO_END: bool = getenv("AUTO_END", "False").lower() == "true"

@@ -400,6 +400,8 @@ class YouTube:
                 "nocheckcertificate": True,
                 "cookiefile": cookie,
             }
+            if config.YTDLP_PROXY_URL:
+                base_opts["proxy"] = config.YTDLP_PROXY_URL
 
             if video:
                 ydl_opts = {
