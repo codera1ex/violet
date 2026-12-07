@@ -142,6 +142,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_user_listens_user_date
                     ON user_listens (user_id, played_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_user_listens_chat_user
+                    ON user_listens (chat_id, user_id);
                 CREATE TABLE IF NOT EXISTS user_streaks (
                     user_id INTEGER PRIMARY KEY,
                     current_streak INTEGER NOT NULL DEFAULT 0,
@@ -149,6 +151,11 @@ class Database:
                     total_listens INTEGER NOT NULL DEFAULT 0,
                     last_listen_date TEXT NOT NULL DEFAULT '',
                     last_announced_date TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS user_dedications (
+                    user_id INTEGER PRIMARY KEY,
+                    dedications_sent INTEGER NOT NULL DEFAULT 0,
+                    dedications_received INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS fsub_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -165,6 +172,12 @@ class Database:
             }
             if "autoplay" not in cols:
                 conn.execute("ALTER TABLE chats ADD COLUMN autoplay INTEGER")
+            ul_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(user_listens)").fetchall()
+            }
+            if "chat_id" not in ul_cols:
+                conn.execute("ALTER TABLE user_listens ADD COLUMN chat_id INTEGER DEFAULT 0")
             conn.commit()
             self._conn = conn
 
@@ -1069,6 +1082,78 @@ class Database:
             }
 
         return await self._run(_q, user_id, today_str, yesterday_str)
+
+    async def record_dedication(self, sender_id: int, receiver_id: int) -> None:
+        if not sender_id or not receiver_id:
+            return
+
+        def _q(conn: sqlite3.Connection, sid: int, rid: int):
+            conn.execute(
+                """
+                INSERT INTO user_dedications (user_id, dedications_sent, dedications_received)
+                VALUES (?, 1, 0)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    dedications_sent = dedications_sent + 1
+                """,
+                (sid,),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_dedications (user_id, dedications_sent, dedications_received)
+                VALUES (?, 0, 1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    dedications_received = dedications_received + 1
+                """,
+                (rid,),
+            )
+            conn.commit()
+
+        await self._run(_q, sender_id, receiver_id)
+
+    async def get_group_wrapped(self, chat_id: int, limit: int = 5) -> dict:
+        def _q(conn: sqlite3.Connection, cid: int, lim: int) -> dict:
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM user_listens WHERE chat_id = ?",
+                (cid,),
+            ).fetchone()
+            total_group_plays = int(total_row["cnt"]) if total_row else 0
+
+            listener_rows = conn.execute(
+                """
+                SELECT ul.user_id, COUNT(*) AS plays,
+                       COALESCE(us.current_streak, 0) AS current_streak,
+                       COALESCE(us.best_streak, 0) AS best_streak
+                FROM user_listens ul
+                LEFT JOIN user_streaks us ON us.user_id = ul.user_id
+                WHERE ul.chat_id = ?
+                GROUP BY ul.user_id
+                ORDER BY plays DESC
+                LIMIT ?
+                """,
+                (cid, lim),
+            ).fetchall()
+
+            track_rows = conn.execute(
+                """
+                SELECT title, COUNT(*) AS plays
+                FROM user_listens
+                WHERE chat_id = ? AND title != ''
+                GROUP BY title
+                ORDER BY plays DESC
+                LIMIT 3
+                """,
+                (cid,),
+            ).fetchall()
+
+            top_tracks = [dict(r) for r in track_rows]
+            return {
+                "total_group_plays": total_group_plays,
+                "top_listeners": [dict(r) for r in listener_rows],
+                "top_track": top_tracks[0] if top_tracks else None,
+                "top_tracks": top_tracks,
+            }
+
+        return await self._run(_q, chat_id, limit)
 
     # FORCE SUBSCRIBE (DM-ONLY) SETTINGS
     async def get_fsub_config(self) -> tuple[bool, str]:

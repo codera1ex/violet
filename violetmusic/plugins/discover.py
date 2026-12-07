@@ -291,6 +291,65 @@ async def _streak(_, m: types.Message):
     await m.reply_text(text)
 
 
+@app.on_message(filters.command(["top", "wrapped"]) & ~app.bl_users)
+@lang.language()
+async def _group_wrapped(_, m: types.Message):
+    if m.chat.type == enums.ChatType.PRIVATE:
+        return await m.reply_text(
+            "🏆 𝖴𝗌𝖾 /top 𝗈𝗋 /wrapped 𝗂𝗇𝗌𝗂𝖽𝖾 𝖺 𝗀𝗋𝗈𝗎𝗉 𝖼𝗁𝖺𝗍!"
+        )
+
+    data = await db.get_group_wrapped(m.chat.id, limit=5)
+    total_plays = data["total_group_plays"]
+    if total_plays == 0 or not data["top_listeners"]:
+        return await m.reply_text(
+            "🎧 𝖭𝗈 𝗅𝗂𝗌𝗍𝖾𝗇𝗌 𝗋𝖾𝖼𝗈𝗋𝖽𝖾𝖽 𝗁𝖾𝗋𝖾 𝗒𝖾𝗍 · 𝖴𝗌𝖾 /play 𝗍𝗈 𝗌𝗍𝖺𝗋𝗍!"
+        )
+
+    user_ids = [row["user_id"] for row in data["top_listeners"]]
+    names: dict[int, str] = {}
+    try:
+        resolved = await app.get_users(user_ids)
+        if not isinstance(resolved, list):
+            resolved = [resolved]
+        for u in resolved:
+            if u and getattr(u, "id", None):
+                names[u.id] = u.first_name or f"User {u.id}"
+    except Exception:
+        pass
+
+    is_wrapped = m.command[0].lower() == "wrapped"
+    header = (
+        "✨ 𝖦𝗋𝗈𝗎𝗉 𝖶𝗋𝖺𝗉𝗉𝖾𝖽"
+        if is_wrapped
+        else "🏆 𝖦𝗋𝗈𝗎𝗉 𝖬𝗎𝗌𝗂𝖼 𝖫𝖾𝖺𝖽𝖾𝗋𝖻𝗈𝖺𝗋𝖽"
+    )
+
+    lines = [f"<b>{header}</b>\n"]
+    for idx, row in enumerate(data["top_listeners"], start=1):
+        uid = row["user_id"]
+        uname = html.escape(names.get(uid) or f"User {uid}")
+        user_link = f'<a href="tg://user?id={uid}">{uname}</a>'
+        plays = row["plays"]
+        streak = row["current_streak"]
+        lines.append(f"{idx}. {user_link} · {plays} 𝗉𝗅𝖺𝗒𝗌 · 🔥 {streak}𝖽")
+
+    top_track = data.get("top_track")
+    if top_track:
+        t_title = html.escape(top_track["title"])
+        lines.append(
+            f"\n🎵 #𝟣 𝖦𝗋𝗈𝗎𝗉 𝖳𝗋𝖺𝖼𝗄: {t_title} ({top_track['plays']}×)"
+        )
+    if is_wrapped and len(data.get("top_tracks", [])) > 1:
+        for t_idx, tr in enumerate(data["top_tracks"][1:3], start=2):
+            lines.append(
+                f"   #{t_idx} {html.escape(tr['title'])} ({tr['plays']}×)"
+            )
+
+    lines.append(f"\n🎧 𝖳𝗈𝗍𝖺𝗅 𝖦𝗋𝗈𝗎𝗉 𝖯𝗅𝖺𝗒𝗌: {total_plays}")
+    await m.reply_text("\n".join(lines))
+
+
 @app.on_message(filters.command(["vibes", "vibe"]) & ~app.bl_users)
 @lang.language()
 async def _vibes(_, m: types.Message):

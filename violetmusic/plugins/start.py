@@ -33,7 +33,8 @@ HELP_TEXTS: dict[str, str] = {
         "• <code>/queue</code> | <code>/playing</code> — View active queue\n"
         "• <code>/shuffle</code> | <code>/clear</code> | <code>/jump &lt;pos&gt;</code> — Queue tools\n"
         "• <code>/like</code> | <code>/favorites</code> | <code>/playfavs</code> — Saved tracks\n"
-        "• <code>/mystats</code> | <code>/streak</code> | <code>/vibes</code> | <code>/discover</code> — Streak &amp; mix"
+        "• <code>/mystats</code> | <code>/streak</code> | <code>/vibes</code> | <code>/discover</code> — Streak &amp; mix\n"
+        "• <code>/dedicate @user &lt;song&gt;</code> | <code>/top</code> | <code>/wrapped</code> — Social &amp; stats"
         "</blockquote>"
     ),
     "admin": (
