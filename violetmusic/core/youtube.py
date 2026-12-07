@@ -46,6 +46,76 @@ class YouTube:
         )
         text = re.sub(r"[^a-z0-9\u0900-\u097f]+", " ", text)
         return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def detect_mood(text: str) -> str:
+        lower = (text or "").lower()
+        mood_keywords: dict[str, tuple[str, ...]] = {
+            "sad": (
+                "sad", "heartbreak", "broken", "breakup", "dard", "judai", "tanhai",
+                "bewafa", "rona", "ansu", "aansu", "khamoshi", "yaad", "adhoore",
+                "adhura", "alvida", "channa mereya", "agar tum saath ho", "tadap",
+                "pain", "tears", "alone", "lonely", "crying", "hurt", "grief",
+                "melancholy", "emotional", "dukhi", "senti", "bekhayali", "khairiyat",
+                "hamari adhuri", "phir bhi tumko", "tu jaane na", "kalank",
+            ),
+            "romantic": (
+                "romantic", "love", "ishq", "pyaar", "pyar", "mohabbat", "dil",
+                "tum hi ho", "sanam", "jaan", "romance", "crush", "kiss", "forever",
+                "wedding", "sajna", "humdum", "soulmate", "raabta", "kesariya",
+                "apna bana le", "mast magan", "zaalima", "tera ban jaunga",
+            ),
+            "chill_lofi": (
+                "lofi", "lo-fi", "chill", "slowed", "reverb", "acoustic",
+                "unplugged", "ambient", "study", "sleep", "night drive",
+                "late night", "calm", "soft", "sufi", "ghazal",
+            ),
+            "party_upbeat": (
+                "party", "dance", "club", "dj", "remix", "bhangra", "rap",
+                "hip hop", "hiphop", "trap", "edm", "bass", "workout", "gym",
+                "hype", "upbeat", "nach", "patola", "phonk", "rock",
+            ),
+        }
+        scores: dict[str, int] = {}
+        for mood, keywords in mood_keywords.items():
+            count = 0
+            for kw in keywords:
+                if " " in kw:
+                    if kw in lower:
+                        count += 1
+                elif re.search(rf"\b{re.escape(kw)}\b", lower):
+                    count += 1
+            if count > 0:
+                scores[mood] = count
+        if not scores:
+            return "neutral"
+        return max(scores, key=lambda m: scores[m])
+
+    @staticmethod
+    def detect_language(text: str) -> str:
+        raw = text or ""
+        if re.search(r"[\u0900-\u097f]", raw):
+            return "hindi_indic"
+        if re.search(r"[\u0600-\u06ff]", raw):
+            return "arabic"
+        if re.search(r"[\u0400-\u04ff]", raw):
+            return "cyrillic"
+        if re.search(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", raw):
+            return "cjk"
+        lower = raw.lower()
+        indic_markers = (
+            "dard", "pyaar", "pyar", "ishq", "dil", "tum", "mera", "teri", "tere",
+            "yaad", "bewafa", "judai", "khuda", "sanam", "bollywood", "hindi",
+            "punjabi", "arijit", "atif", "jubin", "shreya", "pritam", "mithoon",
+            "darshan", "b praak", "sidhu", "diljit", "dhillon", "sonu", "rahat",
+            "t-series", "zee music", "tips", "yrf", "sony music india",
+        )
+        if any(
+            (m in lower if " " in m or "-" in m else re.search(rf"\b{re.escape(m)}\b", lower))
+            for m in indic_markers
+        ):
+            return "hindi_indic"
+        return "english_other"
         self.regex = re.compile(
             r"(https?://)?(www\.|m\.|music\.)?"
             r"(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)"
@@ -156,6 +226,60 @@ class YouTube:
             if norm_curr:
                 excluded_titles.add(norm_curr)
 
+        curr_context = f"{title} {channel_name or ''}".strip()
+        curr_mood = self.detect_mood(curr_context)
+        curr_lang = self.detect_language(curr_context)
+        curr_channel = (channel_name or "").strip().lower()
+        curr_tokens = set(self.normalize_title(title).split()) - {
+            "the", "a", "an", "of", "in", "on", "to", "for", "and", "song", "music", "mix"
+        }
+
+        candidates: list[tuple[Track, int]] = []
+        seen_ids: set[str] = set()
+
+        def _add_candidate(track: Track, rank_bonus: int) -> None:
+            if not track.id or track.id in seen_ids or track.id in excluded_ids:
+                return
+            norm = self.normalize_title(track.title or "")
+            if not norm or norm in excluded_titles:
+                return
+            seen_ids.add(track.id)
+
+            cand_ctx = f"{track.title or ''} {track.channel_name or ''}".strip()
+            cand_mood = self.detect_mood(cand_ctx)
+            cand_lang = self.detect_language(cand_ctx)
+
+            score = rank_bonus
+            if curr_mood != "neutral":
+                if cand_mood == curr_mood:
+                    score += 50
+                elif cand_mood == "neutral":
+                    score += 10
+                elif curr_mood == "sad" and cand_mood in ("party_upbeat", "romantic"):
+                    score -= 45
+                else:
+                    score -= 25
+            elif cand_mood == "neutral":
+                score += 15
+
+            if cand_lang == curr_lang:
+                score += 20
+            else:
+                score -= 15
+
+            cand_channel = (track.channel_name or "").strip().lower()
+            if curr_channel and cand_channel and (
+                curr_channel == cand_channel
+                or curr_channel in cand_channel
+                or cand_channel in curr_channel
+            ):
+                score += 25
+
+            cand_tokens = set(norm.split())
+            overlap = len(curr_tokens & cand_tokens)
+            score += min(overlap * 3, 12)
+            candidates.append((track, score))
+
         if video_id:
             rd_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
             cookie = self.get_cookies()
@@ -179,7 +303,7 @@ class YouTube:
                         return None
 
             rd_info = await asyncio.to_thread(_fetch_rd)
-            for entry in (rd_info or {}).get("entries") or []:
+            for idx, entry in enumerate((rd_info or {}).get("entries") or []):
                 if not entry:
                     continue
                 eid = entry.get("id")
@@ -189,73 +313,100 @@ class YouTube:
                     continue
                 if not isinstance(edur, (int, float)) or edur <= 0 or edur > config.DURATION_LIMIT:
                     continue
-                norm = self.normalize_title(etitle)
-                if not norm or norm in excluded_titles:
-                    continue
                 dur_sec = int(edur)
                 mins, secs = divmod(dur_sec, 60)
                 hrs, mins = divmod(mins, 60)
                 dur_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
                 thumbs = entry.get("thumbnails") or [{}]
                 thumb_url = (thumbs[-1].get("url") or f"https://i.ytimg.com/vi/{eid}/hqdefault.jpg").split("?")[0]
-                return Track(
-                    id=eid,
-                    channel_name=entry.get("channel") or entry.get("uploader") or "",
-                    duration=dur_str,
-                    duration_sec=dur_sec,
-                    message_id=m_id,
-                    title=etitle[:25],
-                    thumbnail=thumb_url,
-                    url=f"https://www.youtube.com/watch?v={eid}",
-                    view_count="",
-                    video=video,
+                _add_candidate(
+                    Track(
+                        id=eid,
+                        channel_name=entry.get("channel") or entry.get("uploader") or "",
+                        duration=dur_str,
+                        duration_sec=dur_sec,
+                        message_id=m_id,
+                        title=etitle[:25],
+                        thumbnail=thumb_url,
+                        url=f"https://www.youtube.com/watch?v={eid}",
+                        view_count="",
+                        video=video,
+                    ),
+                    rank_bonus=max(0, 8 - idx // 2),
                 )
 
-        queries = []
-        clean_title = self.normalize_title(title) or (title or "").strip()
-        clean_channel = (channel_name or "").strip()
-        if clean_channel:
-            queries.append(f"{clean_channel} mix")
-        if clean_title:
-            queries.append(f"{clean_title} mix")
+        has_good_mood = any(
+            self.detect_mood(f"{t.title or ''} {t.channel_name or ''}") == curr_mood
+            for t, _ in candidates
+        )
+        if len(candidates) < 4 or (curr_mood != "neutral" and not has_good_mood):
+            queries = []
+            clean_title = self.normalize_title(title) or (title or "").strip()
+            clean_channel = (channel_name or "").strip()
+            mood_label = curr_mood.replace("_", " ") if curr_mood != "neutral" else "mix"
+            if curr_mood != "neutral" and clean_channel:
+                queries.append(f"{clean_channel} {mood_label} songs")
+            if curr_mood != "neutral" and clean_title:
+                queries.append(f"{clean_title} {mood_label} songs")
+            if not queries:
+                if clean_channel:
+                    queries.append(f"{clean_channel} mix")
+                if clean_title:
+                    queries.append(f"{clean_title} mix")
 
-        for query in queries:
-            try:
-                _search = VideosSearch(query, limit=10, with_live=False)
-                results = await _search.next()
-            except Exception:
-                continue
-
-            for data in (results or {}).get("result", []):
-                vid_id = data.get("id")
-                dur_str = data.get("duration")
-                raw_title = data.get("title") or ""
-                if not vid_id or vid_id in excluded_ids or not dur_str:
-                    continue
-                norm = self.normalize_title(raw_title)
-                if not norm or norm in excluded_titles:
-                    continue
+            for query in queries:
                 try:
-                    dur_sec = utils.to_seconds(dur_str)
+                    _search = VideosSearch(query, limit=10, with_live=False)
+                    results = await _search.next()
                 except Exception:
                     continue
-                if dur_sec <= 0 or dur_sec > config.DURATION_LIMIT:
-                    continue
-                thumbs = data.get("thumbnails") or [{}]
-                thumb_url = (thumbs[-1].get("url") or "").split("?")[0]
-                return Track(
-                    id=vid_id,
-                    channel_name=data.get("channel", {}).get("name"),
-                    duration=dur_str,
-                    duration_sec=dur_sec,
-                    message_id=m_id,
-                    title=raw_title[:25],
-                    thumbnail=thumb_url,
-                    url=data.get("link"),
-                    view_count=data.get("viewCount", {}).get("short"),
-                    video=video,
-                )
-        return None
+
+                for data in (results or {}).get("result", []):
+                    vid_id = data.get("id")
+                    dur_str = data.get("duration")
+                    raw_title = data.get("title") or ""
+                    if not vid_id or vid_id in excluded_ids or not dur_str:
+                        continue
+                    try:
+                        dur_sec = utils.to_seconds(dur_str)
+                    except Exception:
+                        continue
+                    if dur_sec <= 0 or dur_sec > config.DURATION_LIMIT:
+                        continue
+                    thumbs = data.get("thumbnails") or [{}]
+                    thumb_url = (thumbs[-1].get("url") or "").split("?")[0]
+                    _add_candidate(
+                        Track(
+                            id=vid_id,
+                            channel_name=data.get("channel", {}).get("name"),
+                            duration=dur_str,
+                            duration_sec=dur_sec,
+                            message_id=m_id,
+                            title=raw_title[:25],
+                            thumbnail=thumb_url,
+                            url=data.get("link"),
+                            view_count=data.get("viewCount", {}).get("short"),
+                            video=video,
+                        ),
+                        rank_bonus=0,
+                    )
+
+        if not candidates:
+            return None
+
+        best_track, best_score = max(candidates, key=lambda item: item[1])
+        best_ctx = f"{best_track.title or ''} {best_track.channel_name or ''}"
+        logger.info(
+            "autoplay_pick id=%s title=%r mood=%s->%s lang=%s->%s score=%d",
+            best_track.id,
+            best_track.title,
+            curr_mood,
+            self.detect_mood(best_ctx),
+            curr_lang,
+            self.detect_language(best_ctx),
+            best_score,
+        )
+        return best_track
 
     async def playlist(self, limit: int, user: str, url: str, video: bool) -> list[Track | None]:
         tracks = []
@@ -454,19 +605,21 @@ class YouTube:
         return await asyncio.shield(task)
 
     async def get_stream_url(self, video_id: str, video: bool = False) -> str | None:
+        t0 = time.perf_counter()
         url = self.base + video_id
         cookie = self.get_cookies()
         opts: dict = {
             "quiet": True,
             "noplaylist": True,
             "no_warnings": True,
-            "socket_timeout": 10,
+            "socket_timeout": 4,
+            "retries": 1,
             "nocheckcertificate": True,
             "cookiefile": cookie,
             "format": (
                 "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]"
                 if video
-                else "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
+                else "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio"
             ),
         }
         if config.YTDLP_PROXY_URL:
@@ -484,7 +637,23 @@ class YouTube:
                     return None
             return None
 
-        return await asyncio.to_thread(_extract)
+        try:
+            stream_url = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=4.5)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "get_stream_url timed out after %.0fms for %s",
+                (time.perf_counter() - t0) * 1000,
+                video_id,
+            )
+            return None
+
+        logger.info(
+            "get_stream_url %s (%s) in %.0fms",
+            "hit" if stream_url else "miss",
+            video_id,
+            (time.perf_counter() - t0) * 1000,
+        )
+        return stream_url
 
     def schedule_background_cache(self, video_id: str) -> None:
         async def _bg():

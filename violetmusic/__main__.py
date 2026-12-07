@@ -30,19 +30,25 @@ async def idle():
 async def main():
     cleanup_stale_downloads()
     await db.connect()
-    await purge_expired_media_cache()
-    await app.boot()
-    await userbot.boot()
+    await asyncio.gather(
+        purge_expired_media_cache(),
+        app.boot(),
+        userbot.boot(),
+        thumb.start(),
+    )
     await anon.boot()
-    await thumb.start()
 
     for module in all_modules:
         importlib.import_module(f"violetmusic.plugins.{module}")
     logger.info(f"Loaded {len(all_modules)} modules.")
 
+    startup_io = []
     if config.COOKIES_URL:
-        await yt.save_cookies(config.COOKIES_URL)
-    if yt.api: await yt.api.get_session()
+        startup_io.append(yt.save_cookies(config.COOKIES_URL))
+    if yt.api:
+        startup_io.append(yt.api.get_session())
+    if startup_io:
+        await asyncio.gather(*startup_io)
 
     sudoers = await db.get_sudoers()
     app.sudoers.update(sudoers)

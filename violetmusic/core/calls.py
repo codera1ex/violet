@@ -4,6 +4,7 @@
 
 import asyncio
 import os
+import time
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -96,6 +97,7 @@ class TgCall(PyTgCalls):
             pass
 
     async def resolve_playable_path(self, media: Media | Track) -> str | None:
+        t0 = time.perf_counter()
         if media.file_path:
             return media.file_path
         if not media.id:
@@ -105,17 +107,38 @@ class TgCall(PyTgCalls):
             from violetmusic.helpers._media_cache import get_valid_cached_audio
 
             if cached := await get_valid_cached_audio(f"{media.id}:audio"):
+                logger.info(
+                    "resolve_playable_path cache_hit (%s) in %.0fms",
+                    media.id,
+                    (time.perf_counter() - t0) * 1000,
+                )
                 return cached
         elif cached := yt._find_cached_file(media.id, media.video):
+            logger.info(
+                "resolve_playable_path video_cache_hit (%s) in %.0fms",
+                media.id,
+                (time.perf_counter() - t0) * 1000,
+            )
             return cached
 
         stream_url = await yt.get_stream_url(media.id, video=media.video)
         if stream_url:
             if not media.video:
                 yt.schedule_background_cache(media.id)
+            logger.info(
+                "resolve_playable_path stream_url (%s) in %.0fms",
+                media.id,
+                (time.perf_counter() - t0) * 1000,
+            )
             return stream_url
 
-        return await yt.download(media.id, video=media.video)
+        local_path = await yt.download(media.id, video=media.video)
+        logger.info(
+            "resolve_playable_path fallback_dl (%s) in %.0fms",
+            media.id,
+            (time.perf_counter() - t0) * 1000,
+        )
+        return local_path
 
     async def play_media(
         self,
@@ -124,19 +147,19 @@ class TgCall(PyTgCalls):
         media: Media | Track,
         seek_time: int = 0,
     ) -> None:
+        t0 = time.perf_counter()
         client = await db.get_assistant(chat_id)
         _lang = await lang.get_lang(chat_id)
-        _thumb = (
-            await thumb.generate(media)
-            if isinstance(media, Track)
-            else config.DEFAULT_THUMB
-        ) if config.THUMB_GEN else None
 
         if not media.file_path:
             await utils.safe_edit_message(
                 message, _lang["error_no_file"].format(config.SUPPORT_CHAT)
             )
             return await self.play_next(chat_id)
+
+        thumb_task: asyncio.Task[str] | None = None
+        if config.THUMB_GEN and not seek_time and isinstance(media, Track):
+            thumb_task = asyncio.create_task(thumb.generate(media))
 
         def _build_stream(path: str) -> types.MediaStream:
             return types.MediaStream(
@@ -154,6 +177,7 @@ class TgCall(PyTgCalls):
 
         is_remote = media.file_path.startswith(("http://", "https://"))
         try:
+            t_play = time.perf_counter()
             try:
                 await client.play(
                     chat_id=chat_id,
@@ -174,6 +198,7 @@ class TgCall(PyTgCalls):
                     stream=_build_stream(local_path),
                     config=types.GroupCallConfig(auto_start=False),
                 )
+            play_ms = (time.perf_counter() - t_play) * 1000
 
             if not seek_time:
                 media.time = 1
@@ -194,6 +219,19 @@ class TgCall(PyTgCalls):
                 from violetmusic.plugins.misc import schedule_prefetch
 
                 schedule_prefetch(chat_id, lookahead=2)
+                logger.info(
+                    "play_media chat=%s id=%s client_play=%.0fms total=%.0fms",
+                    chat_id,
+                    media.id,
+                    play_ms,
+                    (time.perf_counter() - t0) * 1000,
+                )
+
+                _thumb = (
+                    (await thumb_task if thumb_task else config.DEFAULT_THUMB)
+                    if config.THUMB_GEN
+                    else None
+                )
                 text = _lang["play_media"].format(
                     media.url,
                     media.title,
@@ -228,23 +266,35 @@ class TgCall(PyTgCalls):
                         )
                     media.message_id = sent.id
         except FileNotFoundError:
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             await utils.safe_edit_message(
                 message, _lang["error_no_file"].format(config.SUPPORT_CHAT)
             )
             await self.play_next(chat_id)
         except exceptions.NoActiveGroupCall:
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             await utils.safe_edit_message(message, _lang["error_no_audio"])
             await self.play_next(chat_id)
         except (ConnectionError, ConnectionNotFound, TelegramServerError):
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_tg_server"])
         except RTMPStreamingUnsupported:
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_rtmp"])
         except Exception as ex:
+            if thumb_task and not thumb_task.done():
+                thumb_task.cancel()
             logger.warning("Playback failed in %s: %s", chat_id, ex)
             await self.play_next(chat_id)
 
@@ -285,6 +335,12 @@ class TgCall(PyTgCalls):
         if not next_track:
             return False
 
+        logger.info(
+            "Autoplay selected in chat=%s: %r (from %r)",
+            chat_id,
+            next_track.title,
+            last_media.title,
+        )
         next_track.user = "✨ Autoplay"
         self._consecutive_autoplay[chat_id] += 1
         queue.add(chat_id, next_track)

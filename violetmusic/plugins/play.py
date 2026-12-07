@@ -121,7 +121,6 @@ async def play_hndlr(
                 return
 
         if not file.file_path:
-            await utils.safe_edit_message(sent, m.lang["play_downloading"])
             if not await db.get_call(m.chat.id):
                 file.file_path, _ = await asyncio.gather(
                     anon.resolve_playable_path(file),
