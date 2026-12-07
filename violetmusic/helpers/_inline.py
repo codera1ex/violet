@@ -227,12 +227,16 @@ class Inline:
             rows.append(bottom_row)
         return self.ikm(rows)
 
-    def yt_key(self, link: str) -> types.InlineKeyboardMarkup:
-        return self.ikm(
-            [
-                [
-                    self.ikb(text="❐", copy_text=link),
-                    self.ikb(text=_sans("YouTube"), url=link),
-                ],
-            ]
-        )
+    def yt_key(
+        self, link: str, vidid: str | None = None
+    ) -> types.InlineKeyboardMarkup:
+        row = [self.ikb(text=_sans("YouTube"), url=link)]
+        if vidid and _YT_ID_RE.match(vidid) and config.DOWNLOAD_BOT_USERNAME:
+            row.insert(
+                0,
+                self.ikb(
+                    text=_sans("Download MP3"),
+                    url=f"https://t.me/{config.DOWNLOAD_BOT_USERNAME}?start=aud_{vidid}",
+                ),
+            )
+        return self.ikm([row])

@@ -350,6 +350,43 @@ async def _group_wrapped(_, m: types.Message):
     await m.reply_text("\n".join(lines))
 
 
+@app.on_message(filters.command(["dna", "musicdna"]) & ~app.bl_users)
+@lang.language()
+async def _music_dna(_, m: types.Message):
+    if not m.from_user:
+        return
+    dna = await db.get_user_dna(m.from_user.id)
+    if dna["total_plays"] == 0:
+        return await m.reply_text(
+            "🧬 𝖯𝗅𝖺𝗒 𝖺 𝖿𝖾𝗐 𝗍𝗋𝖺𝖼𝗄𝗌 𝖿𝗂𝗋𝗌𝗍 𝗎𝗌𝗂𝗇𝗀 /play 𝗍𝗈 𝗎𝗇𝗅𝗈𝖼𝗄 𝗒𝗈𝗎𝗋 𝖬𝗎𝗌𝗂𝖼 𝖣𝖭𝖠!"
+        )
+
+    name = html.escape(m.from_user.first_name or "Listener")
+    user_mention = f'<a href="tg://user?id={m.from_user.id}">{name}</a>'
+    top_track = dna.get("top_track")
+    top_track_title = (
+        html.escape(top_track["title"]) if top_track else "N/A"
+    )
+    top_track_plays = int(top_track["plays"]) if top_track else 0
+    ded_part = (
+        f" · 💌 {dna['dedications_sent']} 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽"
+        if dna.get("dedications_sent", 0) > 0
+        else ""
+    )
+
+    text = (
+        f"🧬 <b>𝖬𝗎𝗌𝗂𝖼 𝖣𝖭𝖠 · {user_mention}</b>\n"
+        "<blockquote>"
+        f"🎭 <b>𝖯𝖾𝗋𝗌𝗈𝗇𝖺:</b> {html.escape(dna['persona'])}\n"
+        f"💫 <b>𝖳𝗈𝗉 𝖬𝗈𝗈𝖽:</b> {html.escape(dna['top_mood'])}\n"
+        f"⏰ <b>𝖠𝖼𝗍𝗂𝗏𝖾 𝖧𝗈𝗎𝗋𝗌:</b> {html.escape(dna['time_profile'])}\n"
+        f"🎵 <b>#𝟣 𝖳𝗋𝖺𝖼𝗄:</b> {top_track_title} ({top_track_plays}×)\n"
+        f"🔥 <b>𝖲𝗍𝗋𝖾𝖺𝗄:</b> {dna['current_streak']}𝖽 (𝖡𝖾𝗌𝗍: {dna['best_streak']}𝖽) · 🎧 {dna['total_plays']} 𝗉𝗅𝖺𝗒𝗌{ded_part}"
+        "</blockquote>"
+    )
+    await m.reply_text(text)
+
+
 @app.on_message(filters.command(["vibes", "vibe"]) & ~app.bl_users)
 @lang.language()
 async def _vibes(_, m: types.Message):

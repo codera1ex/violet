@@ -2,6 +2,7 @@
 # Violet Music
 
 
+import html
 from py_yt import VideosSearch
 from pyrogram import types
 
@@ -11,7 +12,7 @@ from violetmusic.helpers import buttons
 
 @app.on_inline_query(~app.bl_users)
 async def inline_query_handler(_, query: types.InlineQuery):
-    text = query.query.strip().lower()
+    text = query.query.strip()
     if not text:
         return
 
@@ -21,36 +22,44 @@ async def inline_query_handler(_, query: types.InlineQuery):
 
         answers = []
         for video in results:
-            title = video.get("title", "Unknown Title").title()
-            duration = video.get("duration", "N/A")
-            views = video.get("viewCount", {}).get("short", "N/A")
-            thumbnail = video.get("thumbnails", [{}])[0].get("url", "").split("?")[0]
-            channel = video.get("channel", {}).get("name", "Unknown Channel")
-            channellink = video.get("channel", {}).get("link", "https://youtube.com")
-            link = video.get("link", "https://youtube.com")
-            published = video.get("publishedTime", "N/A")
+            vid_id = video.get("id") or ""
+            raw_title = video.get("title") or "Unknown Title"
+            title = html.escape(raw_title)
+            duration = html.escape(str(video.get("duration") or "N/A"))
+            views = html.escape(str(video.get("viewCount", {}).get("short") or "N/A"))
+            thumbnail = (
+                video.get("thumbnails", [{}])[0].get("url", "").split("?")[0]
+            )
+            channel = html.escape(
+                video.get("channel", {}).get("name") or "Unknown Channel"
+            )
+            channellink = html.escape(
+                video.get("channel", {}).get("link") or "https://youtube.com",
+                quote=True,
+            )
+            raw_link = video.get("link") or "https://youtube.com"
+            link = html.escape(raw_link, quote=True)
+            published = html.escape(str(video.get("publishedTime") or "N/A"))
 
-            description = f"{views} | {duration} | {channel} | {published}"
+            description = f"{views} | {duration} | {channel}"
             caption = (
-                f"<b>Title:</b> <a href='{link}'>{title[:250]}</a>\n\n"
-                f"<b>Duration:</b> {duration}\n"
-                f"<b>Views:</b> <code>{views}</code>\n"
-                f"<b>Channel:</b> <a href='{channellink}'>{channel}</a>\n"
-                f"<b>Published:</b> {published}\n\n"
-                f"<u><i>Fetched by {app.name}</i></u>"
+                f"🎵 <b>Title:</b> <a href='{link}'>{title[:200]}</a>\n"
+                f"⏱ <b>Duration:</b> <code>{duration}</code>\n"
+                f"👤 <b>Channel:</b> <a href='{channellink}'>{channel}</a>\n"
+                f"👁 <b>Views:</b> <code>{views}</code> · {published}"
             )
 
             answers.append(
                 types.InlineQueryResultPhoto(
                     photo_url=thumbnail,
-                    title=title,
-                    description=description,
+                    title=raw_title[:100],
+                    description=description[:100],
                     caption=caption,
-                    reply_markup=buttons.yt_key(link),
+                    reply_markup=buttons.yt_key(raw_link, vidid=vid_id),
                 )
             )
 
         if answers:
-            await app.answer_inline_query(query.id, results=answers, cache_time=5)
+            await app.answer_inline_query(query.id, results=answers, cache_time=15)
     except Exception:
         pass

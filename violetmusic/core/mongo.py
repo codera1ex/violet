@@ -178,6 +178,8 @@ class Database:
             }
             if "chat_id" not in ul_cols:
                 conn.execute("ALTER TABLE user_listens ADD COLUMN chat_id INTEGER DEFAULT 0")
+            if "played_at" not in ul_cols:
+                conn.execute("ALTER TABLE user_listens ADD COLUMN played_at REAL DEFAULT 0")
             conn.commit()
             self._conn = conn
 
@@ -1154,6 +1156,180 @@ class Database:
             }
 
         return await self._run(_q, chat_id, limit)
+
+    async def get_user_dna(self, user_id: int) -> dict:
+        today_ist = datetime.now(_IST).date()
+        today_str = today_ist.isoformat()
+        yesterday_str = (today_ist - timedelta(days=1)).isoformat()
+
+        def _q(conn: sqlite3.Connection, uid: int, d_str: str, y_str: str) -> dict:
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM user_listens WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            listens_count = int(total_row["cnt"]) if total_row else 0
+
+            streak_row = conn.execute(
+                """
+                SELECT current_streak, best_streak, total_listens, last_listen_date
+                FROM user_streaks
+                WHERE user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+
+            if streak_row:
+                raw_curr = int(streak_row["current_streak"] or 0)
+                best_streak = int(streak_row["best_streak"] or 0)
+                total_plays = max(int(streak_row["total_listens"] or 0), listens_count)
+                last_date = streak_row["last_listen_date"] or ""
+                current_streak = raw_curr if last_date in (d_str, y_str) else 0
+            else:
+                total_plays = listens_count
+                current_streak = 0
+                best_streak = 0
+
+            ded_row = conn.execute(
+                "SELECT dedications_sent FROM user_dedications WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            dedications_sent = int(ded_row["dedications_sent"] or 0) if ded_row else 0
+
+            top_track_row = conn.execute(
+                """
+                SELECT title, video_id, COUNT(*) AS plays
+                FROM user_listens
+                WHERE user_id = ? AND title != ''
+                GROUP BY title
+                ORDER BY plays DESC
+                LIMIT 1
+                """,
+                (uid,),
+            ).fetchone()
+            top_track = dict(top_track_row) if top_track_row else None
+
+            title_rows = conn.execute(
+                """
+                SELECT title, COUNT(*) AS plays
+                FROM user_listens
+                WHERE user_id = ? AND title != ''
+                GROUP BY title
+                ORDER BY plays DESC
+                LIMIT 25
+                """,
+                (uid,),
+            ).fetchall()
+
+            ts_rows = conn.execute(
+                """
+                SELECT played_at
+                FROM user_listens
+                WHERE user_id = ? AND played_at IS NOT NULL AND played_at != '' AND played_at != 0
+                ORDER BY played_at DESC
+                LIMIT 200
+                """,
+                (uid,),
+            ).fetchall()
+
+            buckets = {"night": 0, "early": 0, "day": 0, "evening": 0}
+            for r in ts_rows:
+                raw_ts = r["played_at"]
+                dt_ist = None
+                try:
+                    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                        dt_ist = datetime.fromtimestamp(float(raw_ts), tz=_IST)
+                    elif isinstance(raw_ts, str):
+                        s = raw_ts.strip()
+                        if s.replace(".", "", 1).isdigit() and float(s) > 0:
+                            dt_ist = datetime.fromtimestamp(float(s), tz=_IST)
+                        elif s:
+                            parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                            if parsed.tzinfo is None:
+                                parsed = parsed.replace(tzinfo=timezone.utc)
+                            dt_ist = parsed.astimezone(_IST)
+                except Exception:
+                    dt_ist = None
+
+                if dt_ist is None:
+                    continue
+                hr = dt_ist.hour
+                if hr >= 23 or hr < 5:
+                    buckets["night"] += 1
+                elif 5 <= hr < 11:
+                    buckets["early"] += 1
+                elif 11 <= hr < 17:
+                    buckets["day"] += 1
+                else:
+                    buckets["evening"] += 1
+
+            dominant_bucket = max(buckets, key=lambda k: buckets[k]) if any(buckets.values()) else "none"
+            time_profiles = {
+                "night": "🦉 𝖭𝗂𝗀𝗁𝗍 𝖮𝗐𝗅 (𝟣𝟣 𝖯𝖬 – 𝟦 𝖠𝖬)",
+                "early": "🌅 𝖤𝖺𝗋𝗅𝗒 𝖱𝗂𝗌𝖾𝗋 (𝟧 𝖠𝖬 – 𝟣𝟢 𝖠𝖬)",
+                "day": "☀️ 𝖣𝖺𝗒𝗍𝗂𝗆𝖾 𝖵𝗂𝖻𝖾𝗋 (𝟣𝟣 𝖠𝖬 – 𝟦 𝖯𝖬)",
+                "evening": "🌆 𝖤𝗏𝖾𝗇𝗂𝗇𝗀 𝖢𝗋𝗎𝗂𝗌𝖾𝗋 (𝟧 𝖯𝖬 – 𝟣𝟢 𝖯𝖬)",
+                "none": "🎧 𝖠𝗇𝗒𝗍𝗂𝗆𝖾 𝖫𝗂𝗌𝗍𝖾𝗇𝖾𝗋",
+            }
+            time_profile = time_profiles[dominant_bucket]
+
+            mood_keywords = {
+                "punjabi": (
+                    "sidhu", "karan aujla", "diljit", "ap dhillon", "shubh",
+                    "punjabi", "jatt", "brown munde", "295", "excuses",
+                ),
+                "sad": (
+                    "sad", "bewafa", "judai", "tanhai", "dard", "agar tum",
+                    "channa mereya", "hamari adhuri", "kabira", "khairiyat", "broken",
+                ),
+                "lofi": (
+                    "lofi", "lo-fi", "slowed", "reverb", "chill", "unplugged", "acoustic",
+                ),
+                "retro": (
+                    "90s", "kishore", "kumar sanu", "udit narayan", "alka yagnik",
+                    "rafi", "lata", "old", "retro", "evergreen",
+                ),
+            }
+            mood_scores = {"punjabi": 0, "sad": 0, "lofi": 0, "retro": 0}
+            for row in title_rows:
+                tl = (row["title"] or "").lower()
+                weight = int(row["plays"] or 1)
+                for mkey, kws in mood_keywords.items():
+                    if any(kw in tl for kw in kws):
+                        mood_scores[mkey] += weight
+
+            best_m = max(mood_scores, key=lambda k: mood_scores[k])
+            if mood_scores[best_m] == 0:
+                top_mood = "💖 𝖨𝗌𝗁𝗊 & 𝖱𝗈𝗆𝖺𝗇𝗍𝗂𝖼"
+                persona = (
+                    "🌙 𝖫𝖺𝗍𝖾-𝖭𝗂𝗀𝗁𝗍 𝖨𝗌𝗁𝗊 𝖫𝗂𝗌𝗍𝖾𝗇𝖾𝗋"
+                    if dominant_bucket == "night"
+                    else "💖 𝖱𝗈𝗆𝖺𝗇𝗍𝗂𝖼 𝖬𝖾𝗅𝗈𝖽𝗒 𝖫𝗈𝗏𝖾𝗋"
+                )
+            elif best_m == "punjabi":
+                top_mood = "🔥 𝖯𝗎𝗇𝗃𝖺𝖻𝗂 𝖡𝖾𝖺𝗍𝗌"
+                persona = "🔥 𝖯𝗎𝗇𝗃𝖺𝖻𝗂 𝖡𝖾𝖺𝗍𝗌 𝖠𝖽𝖽𝗂𝖼𝗍"
+            elif best_m == "sad":
+                top_mood = "🥀 𝖣𝗂𝗅 𝖲𝖾 / 𝖲𝗈𝗎𝗅𝖿𝗎𝗅"
+                persona = "🥀 𝖣𝗂𝗅 𝖲𝖾 𝖲𝗈𝗎𝗅𝖿𝗎𝗅 𝖲𝖾𝖾𝗄𝖾𝗋"
+            elif best_m == "lofi":
+                top_mood = "🌊 𝖣𝖾𝗌𝗂 𝖫𝗈-𝖥𝗂"
+                persona = "🌊 𝖬𝗂𝖽𝗇𝗂𝗀𝗁𝗍 𝖫𝗈-𝖥𝗂 𝖣𝗋𝗂𝖿𝗍𝖾𝗋"
+            else:
+                top_mood = "📻 𝖤𝗏𝖾𝗋𝗀𝗋𝖾𝖾𝗇 𝟫𝟢𝗌"
+                persona = "📻 𝖤𝗏𝖾𝗋𝗀𝗋𝖾𝖾𝗇 𝖱𝖾𝗍𝗋𝗈 𝖢𝗈𝗇𝗇𝗈𝗂𝗌𝗌𝖾𝗎𝗋"
+
+            return {
+                "total_plays": total_plays,
+                "current_streak": current_streak,
+                "best_streak": best_streak,
+                "dedications_sent": dedications_sent,
+                "top_track": top_track,
+                "time_profile": time_profile,
+                "top_mood": top_mood,
+                "persona": persona,
+            }
+
+        return await self._run(_q, user_id, today_str, yesterday_str)
 
     # FORCE SUBSCRIBE (DM-ONLY) SETTINGS
     async def get_fsub_config(self) -> tuple[bool, str]:
