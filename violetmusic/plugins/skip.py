@@ -31,8 +31,8 @@ async def _skip(_, m: types.Message):
         if reached:
             await anon.play_next(chat_id)
             return await m.reply_text(
-                f"⏭ Vote skip passed (<b>{current}/{required}</b>)!\nSkipped by: {m.from_user.mention}"
+                f"⏭ 𝖲𝗄𝗂𝗉𝗉𝖾𝖽 𝗍𝗈 𝗇𝖾𝗑𝗍 · 𝖻𝗒 {m.from_user.mention} ({current}/{required})"
             )
         await m.reply_text(
-            f"🗳 Vote skip: <b>{current}/{required}</b> votes needed to skip."
+            f"🗳 𝖵𝗈𝗍𝖾 𝗌𝗄𝗂𝗉: {current}/{required} · 𝖻𝗒 {m.from_user.mention}"
         )

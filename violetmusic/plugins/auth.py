@@ -55,4 +55,6 @@ async def _admincache(_, m: types.Message):
     rel_hist[m.from_user.id] = time.time() + 600
     sent = await m.reply_text(m.lang["admin_cache_reloading"])
     await db.get_admins(m.chat.id, reload=True)
-    await sent.edit_text(m.lang["admin_cache_reloaded"])
+    await utils.safe_edit_message(
+        sent, m.lang["admin_cache_reloaded"].format(m.from_user.mention)
+    )

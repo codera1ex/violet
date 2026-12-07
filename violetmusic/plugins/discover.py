@@ -3,6 +3,7 @@
 
 
 import asyncio
+import random
 from collections import OrderedDict
 from pyrogram import enums, filters, types
 
@@ -14,31 +15,180 @@ _DISCOVER_CACHE: OrderedDict[tuple[int, int], list[Track]] = OrderedDict()
 _DISCOVER_MAX = 128
 
 _MOOD_LABELS = {
-    "sad": "🌧 Sad / Emotional",
-    "romantic": "💘 Romantic",
-    "chill_lofi": "🌙 Chill / Lo-Fi",
-    "party_upbeat": "⚡ Party / Upbeat",
-    "neutral": "🎵 Balanced Mix",
+    "sad": "🌧 Sad / Dil Se",
+    "romantic": "💘 Hindi Romantic / Ishq",
+    "chill_lofi": "🌙 Desi Lo-Fi & Chill",
+    "party_upbeat": "⚡ Punjabi & Desi Beats",
+    "neutral": "🎵 Bollywood & Desi Mix",
 }
 
 _LANG_LABELS = {
-    "hindi_indic": "Hindi / Bollywood / Indic",
-    "english_other": "English / International",
+    "hindi_indic": "Hindi / Punjabi / Haryanvi",
+    "english_other": "International",
     "arabic": "Arabic",
-    "cyrillic": "Russian / Cyrillic",
+    "cyrillic": "Cyrillic",
     "cjk": "CJK",
 }
 
+_INDIAN_VIBES: dict[str, dict] = {
+    "hindi_romantic": {
+        "label": "Hindi Romantic / Ishq",
+        "btn": "💘 Hindi Romantic",
+        "queries": (
+            "Arijit Singh Atif Aslam Hindi romantic songs",
+            "Vishal Mishra Darshan Raval Hindi love songs",
+        ),
+    },
+    "sad_dil_se": {
+        "label": "Sad / Dil Se",
+        "btn": "🌧 Sad / Dil Se",
+        "queries": (
+            "B Praak Jubin Nautiyal Hindi sad songs",
+            "Anuv Jain King Hindi emotional songs",
+        ),
+    },
+    "punjabi_hits": {
+        "label": "Punjabi Hits",
+        "btn": "🔥 Punjabi Hits",
+        "queries": (
+            "Karan Aujla Diljit Dosanjh Punjabi hit songs",
+            "AP Dhillon Shubh Sidhu Moose Wala Punjabi songs",
+        ),
+    },
+    "haryanvi_desi": {
+        "label": "Haryanvi & Desi Beats",
+        "btn": "⚡ Haryanvi Desi",
+        "queries": (
+            "Masoom Sharma Dhanda Nyoliwala Haryanvi songs",
+            "Khasa Aala Chahar Sapna Choudhary Haryanvi hits",
+        ),
+    },
+    "desi_lofi": {
+        "label": "Desi Lo-Fi & Late Night Chill",
+        "btn": "🌙 Desi Lo-Fi",
+        "queries": (
+            "Bollywood lofi Hindi slowed reverb mix",
+            "Ritviz Prateek Kuhad Hindi indie chill songs",
+        ),
+    },
+    "evergreen_90s": {
+        "label": "Evergreen 90s Bollywood",
+        "btn": "📻 90s Bollywood",
+        "queries": (
+            "KK Sonu Nigam 90s Bollywood evergreen hits",
+            "Udit Narayan Kumar Sanu 90s Hindi romantic songs",
+        ),
+    },
+}
 
-@app.on_message(filters.command(["mystats", "vibe"]) & ~app.bl_users)
+_DESI_DISCOVER_SEEDS: dict[str, tuple[str, str]] = {
+    "sad": ("B Praak Jubin Nautiyal Hindi sad songs", "T-Series"),
+    "romantic": ("Arijit Singh Atif Aslam Hindi romantic", "T-Series"),
+    "chill_lofi": ("Bollywood lofi Hindi slowed reverb", "Desi Lofi"),
+    "party_upbeat": ("Karan Aujla Diljit Dosanjh Punjabi hits", "Speed Records"),
+    "neutral": ("Arijit Singh Karan Aujla Hindi Punjabi hits", "T-Series"),
+}
+
+
+def _match_vibe_key(raw: str) -> str | None:
+    q = (raw or "").strip().lower()
+    if not q:
+        return None
+    aliases = {
+        "hindi_romantic": ("hindi", "romantic", "ishq", "love", "arijit", "atif", "vishal", "darshan"),
+        "sad_dil_se": ("sad", "dil", "emotional", "bpraak", "jubin", "anuv", "king", "breakup"),
+        "punjabi_hits": ("punjabi", "karan", "aujla", "diljit", "ap", "dhillon", "shubh", "sidhu"),
+        "haryanvi_desi": ("haryanvi", "desi", "masoom", "dhanda", "khasa", "sapna", "jaat"),
+        "desi_lofi": ("lofi", "lo-fi", "chill", "night", "slowed", "reverb", "ritviz", "prateek"),
+        "evergreen_90s": ("90s", "evergreen", "retro", "kk", "sonu", "udit", "kumar", "sanu"),
+    }
+    for key, words in aliases.items():
+        if any(w in q for w in words):
+            return key
+    return None
+
+
+def _vibes_keyboard() -> types.InlineKeyboardMarkup:
+    ikb = types.InlineKeyboardButton
+    keys = list(_INDIAN_VIBES.keys())
+    rows = [
+        [
+            ikb(
+                text=utils.to_sans(_INDIAN_VIBES[k]["btn"]),
+                callback_data=f"vibe_pick {k}",
+            )
+            for k in keys[i : i + 2]
+        ]
+        for i in range(0, len(keys), 2)
+    ]
+    rows.append([ikb(text=utils.to_sans("✖️ Close"), callback_data="ui close")])
+    return types.InlineKeyboardMarkup(rows)
+
+
+async def _play_or_show_vibe(
+    chat_id: int,
+    is_group: bool,
+    user_mention: str,
+    vibe_key: str,
+    target_msg: types.Message,
+) -> None:
+    vibe = _INDIAN_VIBES.get(vibe_key, _INDIAN_VIBES["hindi_romantic"])
+    query = random.choice(vibe["queries"])
+    track = await yt.search(query, target_msg.id)
+    if not track:
+        return await utils.safe_edit_message(
+            target_msg, f"Couldn't fetch tracks for <b>{vibe['label']}</b> right now."
+        )
+
+    if not is_group:
+        ikm = types.InlineKeyboardMarkup
+        ikb = types.InlineKeyboardButton
+        return await utils.safe_edit_message(
+            target_msg,
+            f"🎧 <b>{vibe['label']}</b>\n\n"
+            f"▶ <a href='{track.url}'>{track.title}</a> (<code>{track.duration}</code>)",
+            reply_markup=ikm(
+                [
+                    [ikb(text=utils.to_sans("Open Track"), url=track.url)],
+                    [ikb(text=utils.to_sans("Back"), callback_data="vibe_menu")],
+                ]
+            ),
+        )
+
+    track.user = user_mention
+    async with utils.get_chat_lock(chat_id):
+        if len(queue.get_queue(chat_id)) >= config.QUEUE_LIMIT:
+            return await utils.safe_edit_message(
+                target_msg, "Queue is full. Clear or skip a track first."
+            )
+        is_active = await db.get_call(chat_id)
+        pos = queue.add(chat_id, track)
+        if pos != 0 or is_active:
+            anon.invalidate_autoplay(chat_id)
+            schedule_prefetch(chat_id, lookahead=2)
+            return await utils.safe_edit_message(
+                target_msg,
+                f"🎧 <b>{vibe['label']}</b> · Queued #{pos}\n"
+                f"▶ <a href='{track.url}'>{track.title}</a> (<code>{track.duration}</code>) · {user_mention}",
+            )
+
+        track.message_id = target_msg.id
+        track.file_path, _ = await asyncio.gather(
+            anon.resolve_playable_path(track),
+            anon.prewarm_call(chat_id),
+        )
+        await anon.play_media(chat_id=chat_id, message=target_msg, media=track)
+
+
+@app.on_message(filters.command(["mystats"]) & ~app.bl_users)
 @lang.language()
 async def _mystats(_, m: types.Message):
     stats = await db.get_user_stats(m.from_user.id)
     if stats["total_plays"] == 0:
         return await m.reply_text(
             f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>{m.from_user.first_name}\'s Vibe</b>\n\n'
-            "<blockquote>No listening history recorded yet.\n"
-            "Play a few songs with <code>/play</code> to build your streak &amp; taste profile!</blockquote>"
+            "No listening history recorded yet.\n"
+            "Play a few songs with <code>/play</code> or <code>/vibes</code> to build your streak!"
         )
 
     mood_label = _MOOD_LABELS.get(stats["top_mood"], stats["top_mood"])
@@ -48,22 +198,78 @@ async def _mystats(_, m: types.Message):
 
     text = (
         f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>{m.from_user.first_name}\'s Listening Vibe</b>\n\n'
-        "<blockquote>"
         f"🔥 <b>Daily Streak:</b> {streak_txt}\n"
         f"🎵 <b>Total Plays:</b> {stats['total_plays']}\n"
         f"🎭 <b>Top Mood:</b> {mood_label}\n"
         f"🌍 <b>Top Language:</b> {lang_label}\n"
         f"🎤 <b>Top Artist:</b> {stats['top_artist']}"
-        "</blockquote>"
     )
     await m.reply_text(text)
 
 
-@app.on_message(filters.command(["discover"]) & ~app.bl_users)
+@app.on_message(filters.command(["vibes", "vibe"]) & ~app.bl_users)
+@lang.language()
+async def _vibes(_, m: types.Message):
+    if m.command[0] == "vibe" and len(m.command) < 2:
+        return await _mystats(_, m)
+
+    if len(m.command) >= 2:
+        arg = " ".join(m.command[1:])
+        vibe_key = _match_vibe_key(arg) or "hindi_romantic"
+        sent = await m.reply_text(f"🎧 𝖫𝗈𝖺𝖽𝗂𝗇𝗀 {_INDIAN_VIBES[vibe_key]['label']}...")
+        return await _play_or_show_vibe(
+            m.chat.id,
+            m.chat.type != enums.ChatType.PRIVATE,
+            m.from_user.mention,
+            vibe_key,
+            sent,
+        )
+
+    await m.reply_text(
+        '<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Indian Vibes — Pick Your Mood</b>\n\n'
+        "Tap a Desi vibe below to stream Hindi, Punjabi, Haryanvi, or Bollywood Lo-Fi right away:",
+        reply_markup=_vibes_keyboard(),
+    )
+
+
+@app.on_callback_query(filters.regex(r"^vibe_(?:pick|menu)\b") & ~app.bl_users)
+@lang.language()
+async def _vibes_cb(_, query: types.CallbackQuery):
+    parts = query.data.split()
+    if parts[0] == "vibe_menu":
+        await utils.safe_answer_callback(query)
+        return await utils.safe_edit_message(
+            query.message,
+            '<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Indian Vibes — Pick Your Mood</b>\n\n'
+            "Tap a Desi vibe below to stream Hindi, Punjabi, Haryanvi, or Bollywood Lo-Fi right away:",
+            reply_markup=_vibes_keyboard(),
+        )
+
+    if len(parts) < 2 or parts[1] not in _INDIAN_VIBES:
+        return await utils.safe_answer_callback(query)
+
+    vibe_key = parts[1]
+    await utils.safe_answer_callback(query, f"🎧 {_INDIAN_VIBES[vibe_key]['label']}")
+    chat = query.message.chat
+    is_group = chat.type != enums.ChatType.PRIVATE
+    if is_group:
+        target_msg = await utils.safe_send(
+            chat.id, f"🎧 𝖫𝗈𝖺𝖽𝗂𝗇𝗀 {_INDIAN_VIBES[vibe_key]['label']}..."
+        )
+        if not target_msg:
+            return
+    else:
+        target_msg = query.message
+    await _play_or_show_vibe(
+        chat.id, is_group, query.from_user.mention, vibe_key, target_msg
+    )
+
+
+@app.on_message(filters.command(["discover", "discovery"]) & ~app.bl_users)
 @lang.language()
 async def _discover(_, m: types.Message):
     stats = await db.get_user_stats(m.from_user.id)
-    sent = await m.reply_text("✨ Curating fresh tracks for your vibe...")
+    sent = await m.reply_text("✨ 𝖢𝗎𝗋𝖺𝗍𝗂𝗇𝗀 𝖿𝗋𝖾𝗌𝗁 𝖣𝖾𝗌𝗂 𝗍𝗋𝖺𝖼𝗄𝗌...")
 
     recent = stats["recent"]
     exclude_ids = {r["video_id"] for r in recent if r.get("video_id")}
@@ -71,9 +277,12 @@ async def _discover(_, m: types.Message):
         yt.normalize_title(r["title"]) for r in recent if r.get("title")
     }
 
+    default_title, default_channel = _DESI_DISCOVER_SEEDS.get(
+        stats["top_mood"], _DESI_DISCOVER_SEEDS["neutral"]
+    )
     seed_video_id = recent[0]["video_id"] if recent else ""
-    seed_title = recent[0]["title"] if recent else f"{stats['top_mood'].replace('_', ' ')} songs"
-    seed_channel = recent[0].get("channel_name", "") if recent else ""
+    seed_title = recent[0]["title"] if recent else default_title
+    seed_channel = recent[0].get("channel_name", "") if recent else default_channel
 
     picks: list[Track] = []
     for i in range(5):
@@ -94,7 +303,7 @@ async def _discover(_, m: types.Message):
 
     if not picks:
         return await utils.safe_edit_message(
-            sent, "Couldn't find fresh recommendations right now. Try playing a song first!"
+            sent, "Couldn't find fresh tracks right now. Try <code>/vibes</code>!"
         )
 
     is_group = m.chat.type != enums.ChatType.PRIVATE
@@ -102,9 +311,9 @@ async def _discover(_, m: types.Message):
     if len(_DISCOVER_CACHE) > _DISCOVER_MAX:
         _DISCOVER_CACHE.popitem(last=False)
 
-    mood_label = _MOOD_LABELS.get(stats["top_mood"], "Balanced Mix")
+    mood_label = _MOOD_LABELS.get(stats["top_mood"], "Bollywood & Desi Mix")
     lines = [
-        f'<tg-emoji emoji-id="5368324170671202286">✨</tg-emoji> <b>Daily Mix — {mood_label}</b>\n'
+        f'<tg-emoji emoji-id="5368324170671202286">✨</tg-emoji> <b>Daily Desi Mix — {mood_label}</b>\n'
     ]
     rows = []
     for idx, tr in enumerate(picks, start=1):
@@ -129,7 +338,7 @@ async def _discover(_, m: types.Message):
             )
     rows.append([types.InlineKeyboardButton(text=utils.to_sans("✖️ Close"), callback_data="ui close")])
 
-    text = lines[0] + "\n<blockquote>" + "\n".join(lines[1:]) + "</blockquote>"
+    text = "\n".join(lines)
     await utils.safe_edit_message(
         sent, text, reply_markup=types.InlineKeyboardMarkup(rows)
     )

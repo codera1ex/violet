@@ -114,7 +114,7 @@ async def _controls(_, query: types.CallbackQuery):
                 curr_item = queue.get_current(chat_id)
                 return await utils.safe_edit_message(
                     query.message,
-                    f"{mtext}\n\n<i>🗳 Vote skip: <b>{current}/{required}</b> ({user})</i>",
+                    f"{mtext}\n\n🗳 𝖵𝗈𝗍𝖾 𝗌𝗄𝗂𝗉: {current}/{required} · 𝖻𝗒 {user}",
                     reply_markup=buttons.controls(
                         chat_id,
                         status=f"Skip Vote: {current}/{required}",
@@ -128,7 +128,7 @@ async def _controls(_, query: types.CallbackQuery):
             await anon.play_next(chat_id)
             await utils.safe_send(
                 chat_id,
-                f"⏭ Vote skip passed (<b>{current}/{required}</b>)!\nSkipped by: {user}",
+                f"⏭ 𝖲𝗄𝗂𝗉𝗉𝖾𝖽 𝗍𝗈 𝗇𝖾𝗑𝗍 · 𝖻𝗒 {user} ({current}/{required})",
             )
             try:
                 await query.message.delete()
@@ -190,10 +190,14 @@ async def _controls(_, query: types.CallbackQuery):
             elif len(queue.get_queue(chat_id)) <= 1:
                 if curr_media := queue.get_current(chat_id):
                     anon.schedule_autoplay_prefetch(chat_id, curr_media)
-            state_label = "ON" if enabled else "OFF"
+            state_label = "On" if enabled else "Off"
             await utils.safe_answer_callback(query, f"✨ Autoplay: {state_label}")
             status = f"✨ Autoplay: {state_label}"
-            reply = f"✨ Autoplay turned <b>{state_label}</b> by {user}"
+            reply = (
+                f"✨ 𝖠𝗎𝗍𝗈𝗉𝗅𝖺𝗒 𝖾𝗇𝖺𝖻𝗅𝖾𝖽 · 𝖻𝗒 {user}"
+                if enabled
+                else f"✨ 𝖠𝗎𝗍𝗈𝗉𝗅𝖺𝗒 𝖽𝗂𝗌𝖺𝖻𝗅𝖾𝖽 · 𝖻𝗒 {user}"
+            )
 
         elif action == "force":
             pos, media = queue.check_item(chat_id, args[3])
@@ -264,7 +268,7 @@ async def _controls(_, query: types.CallbackQuery):
                 )
                 await utils.safe_edit_message(
                     query.message,
-                    f"{mtext}\n\n<i>{reply}</i>",
+                    f"{mtext}\n\n{reply}",
                     reply_markup=keyboard,
                 )
         except Exception:

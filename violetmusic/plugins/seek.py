@@ -40,9 +40,7 @@ async def _replay(_, m: types.Message):
 
         media.user = m.from_user.mention
         await anon.replay(m.chat.id)
-        await m.reply_text(
-            f"🔁 Replaying <b>{media.title}</b> from <code>00:00</code>.\nRequested by: {m.from_user.mention}"
-        )
+        await m.reply_text(m.lang["play_replayed"].format(m.from_user.mention))
 
 
 @app.on_message(filters.command(["seek", "seekback"]) & filters.group & ~app.bl_users)
@@ -92,5 +90,5 @@ async def _seek(_, m: types.Message):
         pos_str = time.strftime("%M:%S", time.gmtime(target))
         await utils.safe_edit_message(
             sent,
-            f"⏩ Seeked to <code>{pos_str}</code>.\nRequested by: {m.from_user.mention}",
+            m.lang["play_seeked"].format(pos_str, m.from_user.mention),
         )

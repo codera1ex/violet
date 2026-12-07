@@ -3,11 +3,35 @@
 
 
 import asyncio
+import re
 from pyrogram import enums, filters, types
 
 from violetmusic import anon, app, config, db, lang, queue
 from violetmusic.helpers import Track, utils
 from violetmusic.plugins.misc import schedule_prefetch
+
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_URL_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/)|youtu\.be/|music\.youtube\.com/watch\?(?:.*&)?v=)([A-Za-z0-9_-]{11})"
+)
+
+
+def _extract_yt_id(row: dict) -> str | None:
+    vid = (row.get("video_id") or "").strip()
+    if _YT_ID_RE.match(vid):
+        return vid
+    url = (row.get("url") or "").strip()
+    if m := _YT_URL_RE.search(url):
+        return m.group(1)
+    return None
+
+
+def _fav_download_url(row: dict) -> str:
+    yt_id = _extract_yt_id(row)
+    bot_user = (config.DOWNLOAD_BOT_USERNAME or "MediaSaveoBot").lstrip("@")
+    if yt_id and bot_user:
+        return f"https://t.me/{bot_user}?start=aud_{yt_id}"
+    return (row.get("url") or "").strip()
 
 
 def _fav_to_track(row: dict, user_mention: str) -> Track:
@@ -32,8 +56,8 @@ def _build_favs_ui(
     if not favs:
         return (
             f"❤️ <b>{user_name}'s Favorites</b>\n\n"
-            "<blockquote>No saved tracks yet.\n"
-            "Use <code>/like</code> or tap ❤️ on the player card to save tracks.</blockquote>",
+            "No saved tracks yet.\n"
+            "Use <code>/like</code> or tap Favorite on the player card to save tracks.",
             ikm([[ikb(text=utils.to_sans("✖️ Close"), callback_data="ui close")]]),
         )
 
@@ -42,7 +66,9 @@ def _build_favs_ui(
     for idx, fav in enumerate(favs[:10], start=1):
         title = (fav.get("title") or "Unknown")[:26]
         dur = fav.get("duration") or "00:00"
-        lines.append(f"<b>{idx}.</b> {title} (<code>{dur}</code>)")
+        dl_url = _fav_download_url(fav)
+        title_html = f"<a href='{dl_url}'>{title}</a>" if dl_url else title
+        lines.append(f"<b>{idx}.</b> {title_html} (<code>{dur}</code>)")
         vid = fav["video_id"]
         if is_group:
             rows.append(
@@ -54,7 +80,7 @@ def _build_favs_ui(
         else:
             rows.append(
                 [
-                    ikb(text=utils.to_sans(f"{idx}. {title[:22]}"), url=fav.get("url") or f"https://www.youtube.com/watch?v={vid}"),
+                    ikb(text=utils.to_sans(f"{idx}. {title[:22]}"), url=dl_url or f"https://www.youtube.com/watch?v={vid}"),
                     ikb(text="🗑", callback_data=f"fav del {vid}"),
                 ]
             )
@@ -62,7 +88,7 @@ def _build_favs_ui(
     if is_group:
         rows.append([ikb(text=utils.to_sans("▶ Play All Favorites"), callback_data="fav playall")])
     rows.append([ikb(text=utils.to_sans("✖️ Close"), callback_data="ui close")])
-    caption = "\n".join(lines[:1]) + "\n<blockquote>" + "\n".join(lines[1:]) + "</blockquote>"
+    caption = "\n".join(lines)
     return caption, ikm(rows)
 
 

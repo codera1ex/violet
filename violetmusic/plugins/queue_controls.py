@@ -17,7 +17,7 @@ async def _shuffle(_, m: types.Message):
             return await m.reply_text("Not enough upcoming tracks in queue to shuffle.")
 
         await m.reply_text(
-            f"🔀 Shuffled <b>{count}</b> upcoming tracks in the queue.\nRequested by: {m.from_user.mention}"
+            f"🔀 𝖰𝗎𝖾𝗎𝖾 𝗌𝗁𝗎𝖿𝖿𝗅𝖾𝖽 ({count}) · 𝖻𝗒 {m.from_user.mention}"
         )
 
 
@@ -37,7 +37,7 @@ async def _clear_upcoming(_, m: types.Message):
             anon.cleanup_file(item.file_path)
 
         await m.reply_text(
-            f"🧹 Cleared <b>{len(removed)}</b> upcoming tracks from the queue.\nRequested by: {m.from_user.mention}"
+            f"🧹 𝖴𝗉𝖼𝗈𝗆𝗂𝗇𝗀 𝖼𝗅𝖾𝖺𝗋𝖾𝖽 ({len(removed)}) · 𝖻𝗒 {m.from_user.mention}"
         )
 
 
@@ -71,5 +71,5 @@ async def _jump(_, m: types.Message):
 
         await anon.play_next(m.chat.id)
         await m.reply_text(
-            f"⏭ Jumped to position <b>{position}</b>: <b>{target.title}</b>\nRequested by: {m.from_user.mention}"
+            f"⏭ 𝖩𝗎𝗆𝗉𝖾𝖽 𝗍𝗈 #{position} · 𝖻𝗒 {m.from_user.mention}"
         )
