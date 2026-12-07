@@ -4,10 +4,25 @@
 import asyncio
 import sqlite3
 import threading
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from random import randint
 from time import time
+
+try:
+    from zoneinfo import ZoneInfo
+    _IST = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
+_STREAK_MILESTONES = (3, 7, 14, 30, 50, 100, 365)
+
+
+def _next_streak_milestone(current: int) -> int:
+    for m in _STREAK_MILESTONES:
+        if m > current:
+            return m
+    return current + 30
 
 from violetmusic import config, logger, userbot
 
@@ -127,6 +142,14 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_user_listens_user_date
                     ON user_listens (user_id, played_date DESC);
+                CREATE TABLE IF NOT EXISTS user_streaks (
+                    user_id INTEGER PRIMARY KEY,
+                    current_streak INTEGER NOT NULL DEFAULT 0,
+                    best_streak INTEGER NOT NULL DEFAULT 0,
+                    total_listens INTEGER NOT NULL DEFAULT 0,
+                    last_listen_date TEXT NOT NULL DEFAULT '',
+                    last_announced_date TEXT NOT NULL DEFAULT ''
+                );
                 CREATE TABLE IF NOT EXISTS fsub_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     fsub_enabled INTEGER NOT NULL DEFAULT 1,
@@ -816,11 +839,20 @@ class Database:
         channel_name: str,
         mood: str,
         language: str,
-    ) -> None:
+    ) -> dict:
         if not user_id or not video_id:
-            return
+            return {
+                "event": "ignored",
+                "current_streak": 0,
+                "best_streak": 0,
+                "total_listens": 0,
+                "next_milestone": 3,
+                "should_announce": False,
+            }
         now = time()
-        today_str = date.today().isoformat()
+        today_ist = datetime.now(_IST).date()
+        today_str = today_ist.isoformat()
+        yesterday_str = (today_ist - timedelta(days=1)).isoformat()
 
         def _q(
             conn: sqlite3.Connection,
@@ -832,8 +864,9 @@ class Database:
             md: str,
             lg: str,
             d_str: str,
+            y_str: str,
             ts: float,
-        ):
+        ) -> dict:
             conn.execute(
                 """
                 INSERT INTO user_listens (
@@ -843,9 +876,76 @@ class Database:
                 """,
                 (uid, cid, vid, ttl, ch, md, lg, d_str, ts),
             )
-            conn.commit()
 
-        await self._run(
+            row = conn.execute(
+                """
+                SELECT current_streak, best_streak, total_listens,
+                       last_listen_date, last_announced_date
+                FROM user_streaks
+                WHERE user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+
+            if not row or int(row["total_listens"] or 0) == 0:
+                curr = 1
+                best = 1
+                total = 1
+                last_ann = row["last_announced_date"] if row else ""
+                event = "new_user"
+            else:
+                curr = int(row["current_streak"] or 0)
+                best = int(row["best_streak"] or 0)
+                total = int(row["total_listens"] or 0)
+                last_date = row["last_listen_date"] or ""
+                last_ann = row["last_announced_date"] or ""
+
+                if last_date == d_str:
+                    total += 1
+                    event = "same_day"
+                elif last_date == y_str:
+                    curr += 1
+                    best = max(best, curr)
+                    total += 1
+                    event = "milestone" if curr in _STREAK_MILESTONES else "extended"
+                else:
+                    curr = 1
+                    best = max(best, 1)
+                    total += 1
+                    event = "comeback"
+
+            should_announce = (
+                event in ("new_user", "extended", "milestone", "comeback")
+                and last_ann != d_str
+            )
+            new_ann = d_str if should_announce else last_ann
+
+            conn.execute(
+                """
+                INSERT INTO user_streaks (
+                    user_id, current_streak, best_streak, total_listens,
+                    last_listen_date, last_announced_date
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    current_streak = excluded.current_streak,
+                    best_streak = excluded.best_streak,
+                    total_listens = excluded.total_listens,
+                    last_listen_date = excluded.last_listen_date,
+                    last_announced_date = excluded.last_announced_date
+                """,
+                (uid, curr, best, total, d_str, new_ann),
+            )
+            conn.commit()
+            return {
+                "event": event,
+                "current_streak": curr,
+                "best_streak": best,
+                "total_listens": total,
+                "next_milestone": _next_streak_milestone(curr),
+                "should_announce": should_announce,
+            }
+
+        return await self._run(
             _q,
             user_id,
             chat_id,
@@ -855,16 +955,55 @@ class Database:
             mood or "neutral",
             language or "english_other",
             today_str,
+            yesterday_str,
             now,
         )
 
     async def get_user_stats(self, user_id: int) -> dict:
-        def _q(conn: sqlite3.Connection, uid: int) -> dict:
+        today_ist = datetime.now(_IST).date()
+        today_str = today_ist.isoformat()
+        yesterday_str = (today_ist - timedelta(days=1)).isoformat()
+
+        def _q(conn: sqlite3.Connection, uid: int, d_str: str, y_str: str) -> dict:
+            streak_row = conn.execute(
+                """
+                SELECT current_streak, best_streak, total_listens, last_listen_date
+                FROM user_streaks
+                WHERE user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+
             total_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM user_listens WHERE user_id = ?",
                 (uid,),
             ).fetchone()
-            total_plays = int(total_row["cnt"]) if total_row else 0
+            listens_count = int(total_row["cnt"]) if total_row else 0
+
+            if streak_row:
+                raw_curr = int(streak_row["current_streak"] or 0)
+                best_streak = int(streak_row["best_streak"] or 0)
+                total_plays = max(int(streak_row["total_listens"] or 0), listens_count)
+                last_date = streak_row["last_listen_date"] or ""
+                current_streak = raw_curr if last_date in (d_str, y_str) else 0
+            else:
+                total_plays = listens_count
+                date_rows = conn.execute(
+                    """
+                    SELECT DISTINCT played_date
+                    FROM user_listens
+                    WHERE user_id = ?
+                    ORDER BY played_date DESC
+                    """,
+                    (uid,),
+                ).fetchall()
+                played_dates = {row["played_date"] for row in date_rows}
+                current_streak = 0
+                cursor = today_ist if d_str in played_dates else (today_ist - timedelta(days=1))
+                while cursor.isoformat() in played_dates:
+                    current_streak += 1
+                    cursor -= timedelta(days=1)
+                best_streak = current_streak
 
             mood_row = conn.execute(
                 """
@@ -905,24 +1044,6 @@ class Database:
             ).fetchone()
             top_artist = artist_row["channel_name"] if artist_row else "N/A"
 
-            date_rows = conn.execute(
-                """
-                SELECT DISTINCT played_date
-                FROM user_listens
-                WHERE user_id = ?
-                ORDER BY played_date DESC
-                """,
-                (uid,),
-            ).fetchall()
-            played_dates = {row["played_date"] for row in date_rows}
-
-            streak = 0
-            today = date.today()
-            cursor = today if today.isoformat() in played_dates else (today - timedelta(days=1))
-            while cursor.isoformat() in played_dates:
-                streak += 1
-                cursor -= timedelta(days=1)
-
             recent_rows = conn.execute(
                 """
                 SELECT video_id, title, channel_name, mood, language
@@ -937,14 +1058,17 @@ class Database:
 
             return {
                 "total_plays": total_plays,
-                "streak": streak,
+                "streak": current_streak,
+                "current_streak": current_streak,
+                "best_streak": best_streak,
+                "next_milestone": _next_streak_milestone(current_streak),
                 "top_mood": top_mood,
                 "top_language": top_language,
                 "top_artist": top_artist,
                 "recent": recent,
             }
 
-        return await self._run(_q, user_id)
+        return await self._run(_q, user_id, today_str, yesterday_str)
 
     # FORCE SUBSCRIBE (DM-ONLY) SETTINGS
     async def get_fsub_config(self) -> tuple[bool, str]:

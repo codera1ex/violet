@@ -3,6 +3,7 @@
 
 
 import asyncio
+import html
 import random
 from collections import OrderedDict
 from pyrogram import enums, filters, types
@@ -90,6 +91,50 @@ _DESI_DISCOVER_SEEDS: dict[str, tuple[str, str]] = {
 }
 
 
+async def record_and_announce_streak(
+    chat_id: int,
+    user: types.User | None,
+    video_id: str,
+    title: str,
+    channel_name: str,
+    is_group: bool,
+) -> None:
+    if not user or getattr(user, "is_bot", False) or not getattr(user, "id", None) or user.id < 0:
+        return
+    try:
+        ctx = f"{title} {channel_name}"
+        res = await db.record_listen(
+            user_id=user.id,
+            chat_id=chat_id,
+            video_id=video_id,
+            title=title or "Unknown",
+            channel_name=channel_name or "",
+            mood=yt.detect_mood(ctx),
+            language=yt.detect_language(ctx),
+        )
+        if not is_group or not res.get("should_announce"):
+            return
+
+        name = html.escape(user.first_name or "Listener")
+        mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+        event = res["event"]
+        curr = res["current_streak"]
+        best = res["best_streak"]
+
+        if event == "new_user":
+            text = f"✨ 𝖭𝖾𝗐 𝖫𝗂𝗌𝗍𝖾𝗇𝖾𝗋 · {mention} 𝗌𝗍𝖺𝗋𝗍𝖾𝖽 𝗍𝗁𝖾𝗂𝗋 𝗆𝗎𝗌𝗂𝖼 𝗌𝗍𝗋𝖾𝖺𝗄 · 🔥 𝟣 𝖣𝖺𝗒"
+        elif event == "milestone":
+            text = f"🏆 𝖲𝗍𝗋𝖾𝖺𝗄 𝖬𝗂𝗅𝖾𝗌𝗍𝗈𝗇𝖾 · {mention} 𝗁𝗂𝗍 🔥 {curr} 𝖣𝖺𝗒𝗌 𝗌𝗍𝗋𝖺𝗂𝗀𝗁𝗍!"
+        elif event == "comeback":
+            text = f"⚡ 𝖲𝗍𝗋𝖾𝖺𝗄 𝖱𝖾𝗂𝗀𝗇𝗂𝗍𝖾𝖽 · {mention} 𝗂𝗌 𝖻𝖺𝖼𝗄 𝖺𝗍 🔥 𝟣 𝖣𝖺𝗒 (𝖡𝖾𝗌𝗍: {best}𝖽)"
+        else:
+            text = f"🔥 {curr}-𝖣𝖺𝗒 𝖲𝗍𝗋𝖾𝖺𝗄 · {mention} 𝗂𝗌 𝗈𝗇 𝖺 𝗋𝗈𝗅𝗅 (𝖡𝖾𝗌𝗍: {best}𝖽)"
+
+        await utils.safe_send(chat_id, text)
+    except Exception:
+        pass
+
+
 def _match_vibe_key(raw: str) -> str | None:
     q = (raw or "").strip().lower()
     if not q:
@@ -128,10 +173,11 @@ def _vibes_keyboard() -> types.InlineKeyboardMarkup:
 async def _play_or_show_vibe(
     chat_id: int,
     is_group: bool,
-    user_mention: str,
+    user: types.User,
     vibe_key: str,
     target_msg: types.Message,
 ) -> None:
+    user_mention = user.mention
     vibe = _INDIAN_VIBES.get(vibe_key, _INDIAN_VIBES["hindi_romantic"])
     query = random.choice(vibe["queries"])
     track = await yt.search(query, target_msg.id)
@@ -156,6 +202,17 @@ async def _play_or_show_vibe(
         )
 
     track.user = user_mention
+    if track.id:
+        asyncio.create_task(
+            record_and_announce_streak(
+                chat_id,
+                user,
+                track.id,
+                track.title or "Unknown",
+                getattr(track, "channel_name", "") or "",
+                is_group=True,
+            )
+        )
     async with utils.get_chat_lock(chat_id):
         if len(queue.get_queue(chat_id)) >= config.QUEUE_LIMIT:
             return await utils.safe_edit_message(
@@ -193,16 +250,43 @@ async def _mystats(_, m: types.Message):
 
     mood_label = _MOOD_LABELS.get(stats["top_mood"], stats["top_mood"])
     lang_label = _LANG_LABELS.get(stats["top_language"], stats["top_language"])
-    streak = stats["streak"]
+    streak = stats["current_streak"]
+    best_streak = stats["best_streak"]
     streak_txt = f"{streak} day{'s' if streak != 1 else ''}"
 
     text = (
         f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>{m.from_user.first_name}\'s Listening Vibe</b>\n\n'
-        f"🔥 <b>Daily Streak:</b> {streak_txt}\n"
+        f"🔥 <b>Daily Streak:</b> {streak_txt} (Best: {best_streak}d)\n"
         f"🎵 <b>Total Plays:</b> {stats['total_plays']}\n"
         f"🎭 <b>Top Mood:</b> {mood_label}\n"
         f"🌍 <b>Top Language:</b> {lang_label}\n"
         f"🎤 <b>Top Artist:</b> {stats['top_artist']}"
+    )
+    await m.reply_text(text)
+
+
+@app.on_message(filters.command(["streak", "streaks"]) & ~app.bl_users)
+@lang.language()
+async def _streak(_, m: types.Message):
+    stats = await db.get_user_stats(m.from_user.id)
+    curr = stats["current_streak"]
+    best = stats["best_streak"]
+    total = stats["total_plays"]
+    next_ms = stats["next_milestone"]
+    days_left = max(0, next_ms - curr)
+    name = html.escape(m.from_user.first_name or "Listener")
+    mention = f'<a href="tg://user?id={m.from_user.id}">{name}</a>'
+
+    curr_unit = "𝖣𝖺𝗒" if curr == 1 else "𝖣𝖺𝗒𝗌"
+    best_unit = "𝖣𝖺𝗒" if best == 1 else "𝖣𝖺𝗒𝗌"
+    left_unit = "𝖽𝖺𝗒" if days_left == 1 else "𝖽𝖺𝗒𝗌"
+
+    text = (
+        f"🔥 {mention}\n\n"
+        f"🔥 𝖢𝗎𝗋𝗋𝖾𝗇𝗍 𝖲𝗍𝗋𝖾𝖺𝗄 · <code>{curr} {curr_unit}</code>\n"
+        f"🏅 𝖡𝖾𝗌𝗍 𝖲𝗍𝗋𝖾𝖺𝗄 · <code>{best} {best_unit}</code>\n"
+        f"🎵 𝖳𝗋𝖺𝖼𝗄𝗌 𝖯𝗅𝖺𝗒𝖾𝖽 · <code>{total}</code>\n"
+        f"🎯 𝖭𝖾𝗑𝗍 𝖬𝗂𝗅𝖾𝗌𝗍𝗈𝗇𝖾 · <code>{next_ms} 𝖣𝖺𝗒𝗌 · {days_left} {left_unit} 𝗍𝗈 𝗀𝗈</code>"
     )
     await m.reply_text(text)
 
@@ -220,7 +304,7 @@ async def _vibes(_, m: types.Message):
         return await _play_or_show_vibe(
             m.chat.id,
             m.chat.type != enums.ChatType.PRIVATE,
-            m.from_user.mention,
+            m.from_user,
             vibe_key,
             sent,
         )
@@ -261,7 +345,7 @@ async def _vibes_cb(_, query: types.CallbackQuery):
     else:
         target_msg = query.message
     await _play_or_show_vibe(
-        chat.id, is_group, query.from_user.mention, vibe_key, target_msg
+        chat.id, is_group, query.from_user, vibe_key, target_msg
     )
 
 
@@ -362,6 +446,17 @@ async def _discover_cb(_, query: types.CallbackQuery):
     track = picks[idx]
     track.user = query.from_user.mention
     await utils.safe_answer_callback(query, f"▶ Queuing {track.title[:24]}...")
+    if track.id:
+        asyncio.create_task(
+            record_and_announce_streak(
+                chat_id,
+                query.from_user,
+                track.id,
+                track.title or "Unknown",
+                getattr(track, "channel_name", "") or "",
+                is_group=(query.message.chat.type != enums.ChatType.PRIVATE),
+            )
+        )
 
     status_msg = await utils.safe_send(chat_id, f"▶ Loading <b>{track.title}</b>...")
     if not status_msg:
