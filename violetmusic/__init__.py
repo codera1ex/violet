@@ -10,6 +10,11 @@ from logging.handlers import RotatingFileHandler
 try:
     import uvloop
     uvloop.install()
+    import asyncio as _aio
+    try:
+        _aio.get_event_loop()
+    except RuntimeError:
+        _aio.set_event_loop(_aio.new_event_loop())
 except ImportError:
     pass
 
