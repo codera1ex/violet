@@ -33,6 +33,9 @@ class YouTube:
         self._search_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._cache_ttl = 3600
         self._cache_max = 512
+        self._stream_cache: OrderedDict[str, tuple[str, str, str, str, float]] = OrderedDict()
+        self._stream_cache_ttl = 4 * 3600
+        self._stream_cache_max = 500
         self._bg_tasks: set[asyncio.Task] = set()
 
     @staticmethod
@@ -661,13 +664,29 @@ class YouTube:
 
     async def get_stream_url(self, video_id: str, video: bool = False) -> str | None:
         t0 = time.perf_counter()
+        cache_key = f"{video_id}:{'v' if video else 'a'}"
+        cached = self._stream_cache.get(cache_key)
+        if cached is not None:
+            stream_url, _, _, _, ts = cached
+            if time.time() - ts < self._stream_cache_ttl:
+                self._stream_cache.move_to_end(cache_key)
+                logger.info(
+                    "get_stream_url lru_hit (%s) in %.0fms",
+                    video_id,
+                    (time.perf_counter() - t0) * 1000,
+                )
+                return stream_url
+            self._stream_cache.pop(cache_key, None)
+
         url = self.base + video_id
         cookie = self.get_cookies()
         opts: dict = {
             "quiet": True,
             "noplaylist": True,
+            "skip_download": True,
             "no_warnings": True,
-            "socket_timeout": 3.5,
+            "socket_timeout": 5,
+            "extractor_retries": 1,
             "retries": 1,
             "nocheckcertificate": True,
             "cookiefile": cookie,
@@ -685,15 +704,20 @@ class YouTube:
                 try:
                     info = ydl.extract_info(url, download=False)
                     if info:
-                        stream_url = info.get("url")
-                        if stream_url and stream_url.startswith(("http://", "https://")):
-                            return stream_url
+                        s_url = info.get("url")
+                        if s_url and s_url.startswith(("http://", "https://")):
+                            return (
+                                s_url,
+                                info.get("title") or "",
+                                str(info.get("duration") or ""),
+                                info.get("channel") or info.get("uploader") or "",
+                            )
                 except Exception:
                     return None
             return None
 
         try:
-            stream_url = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=4.0)
+            extracted = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=5.0)
         except asyncio.TimeoutError:
             logger.warning(
                 "get_stream_url timed out after %.0fms for %s",
@@ -701,6 +725,13 @@ class YouTube:
                 video_id,
             )
             return None
+
+        stream_url = None
+        if extracted:
+            stream_url, title, dur, ch = extracted
+            self._stream_cache[cache_key] = (stream_url, title, dur, ch, time.time())
+            if len(self._stream_cache) > self._stream_cache_max:
+                self._stream_cache.popitem(last=False)
 
         logger.info(
             "get_stream_url %s (%s) in %.0fms",

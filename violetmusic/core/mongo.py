@@ -35,6 +35,8 @@ class Database:
         self.lang = {}
         self.users = []
         self.maintenance_mode: bool | None = None
+        self.fsub_config: tuple[bool, str] | None = None
+        self.sudoers_cache: list[int] | None = None
 
     def _connect_sync(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,6 +45,7 @@ class Database:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.executescript(
@@ -515,6 +518,9 @@ class Database:
 
     # SUDO METHODS
     async def add_sudo(self, user_id: int) -> None:
+        if self.sudoers_cache is not None and user_id not in self.sudoers_cache:
+            self.sudoers_cache.append(user_id)
+
         def _q(conn: sqlite3.Connection, uid: int):
             conn.execute(
                 "INSERT OR IGNORE INTO sudoers (user_id) VALUES (?)", (uid,)
@@ -524,6 +530,9 @@ class Database:
         await self._run(_q, user_id)
 
     async def del_sudo(self, user_id: int) -> None:
+        if self.sudoers_cache is not None and user_id in self.sudoers_cache:
+            self.sudoers_cache.remove(user_id)
+
         def _q(conn: sqlite3.Connection, uid: int):
             conn.execute("DELETE FROM sudoers WHERE user_id = ?", (uid,))
             conn.commit()
@@ -531,11 +540,13 @@ class Database:
         await self._run(_q, user_id)
 
     async def get_sudoers(self) -> list[int]:
-        def _q(conn: sqlite3.Connection):
-            rows = conn.execute("SELECT user_id FROM sudoers").fetchall()
-            return [row["user_id"] for row in rows]
+        if self.sudoers_cache is None:
+            def _q(conn: sqlite3.Connection):
+                rows = conn.execute("SELECT user_id FROM sudoers").fetchall()
+                return [row["user_id"] for row in rows]
 
-        return await self._run(_q)
+            self.sudoers_cache = await self._run(_q)
+        return list(self.sudoers_cache)
 
     async def add_sudoer(self, user_id: int) -> None:
         await self.add_sudo(user_id)
@@ -937,17 +948,22 @@ class Database:
 
     # FORCE SUBSCRIBE (DM-ONLY) SETTINGS
     async def get_fsub_config(self) -> tuple[bool, str]:
-        def _q(conn: sqlite3.Connection) -> tuple[bool, str]:
-            row = conn.execute(
-                "SELECT fsub_enabled, fsub_channel FROM fsub_settings WHERE id = 1"
-            ).fetchone()
-            if not row:
-                return True, "heysticky"
-            return bool(row["fsub_enabled"]), (row["fsub_channel"] or "heysticky")
+        if self.fsub_config is None:
+            def _q(conn: sqlite3.Connection) -> tuple[bool, str]:
+                row = conn.execute(
+                    "SELECT fsub_enabled, fsub_channel FROM fsub_settings WHERE id = 1"
+                ).fetchone()
+                if not row:
+                    return True, "heysticky"
+                return bool(row["fsub_enabled"]), (row["fsub_channel"] or "heysticky")
 
-        return await self._run(_q)
+            self.fsub_config = await self._run(_q)
+        return self.fsub_config
 
     async def set_fsub_enabled(self, enabled: bool) -> None:
+        _, ch = await self.get_fsub_config()
+        self.fsub_config = (enabled, ch)
+
         def _q(conn: sqlite3.Connection, flag: int):
             conn.execute(
                 """
@@ -962,6 +978,8 @@ class Database:
         await self._run(_q, int(enabled))
 
     async def set_fsub_channel(self, channel: str) -> None:
+        self.fsub_config = (True, channel)
+
         def _q(conn: sqlite3.Connection, ch: str):
             conn.execute(
                 """
@@ -980,6 +998,9 @@ class Database:
         await self.get_users()
         await self.get_blacklisted(True)
         await self.get_logger()
+        await self.get_fsub_config()
+        await self.get_maintenance_mode()
+        await self.get_sudoers()
         logger.info("Database cache loaded.")
 
 

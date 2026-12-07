@@ -284,6 +284,7 @@ class TgCall(PyTgCalls):
             except Exception:
                 if not is_remote or not media.id:
                     raise
+                yt._stream_cache.pop(f"{media.id}:{'v' if media.video else 'a'}", None)
                 local_path = await yt.download(
                     media.id,
                     video=media.video,
