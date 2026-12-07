@@ -29,6 +29,7 @@ class Database:
 
         self.assistant = {}
         self.auth = {}
+        self.autoplay: dict[int, bool] = {}
         self.chats = []
         self.lang = {}
         self.users = []
@@ -48,7 +49,8 @@ class Database:
                     chat_id INTEGER PRIMARY KEY,
                     cmd_delete INTEGER NOT NULL DEFAULT 0,
                     admin_play INTEGER NOT NULL DEFAULT 0,
-                    lang TEXT
+                    lang TEXT,
+                    autoplay INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY
@@ -89,6 +91,12 @@ class Database:
                     ON media_cache (expires_at);
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chats)").fetchall()
+            }
+            if "autoplay" not in cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN autoplay INTEGER")
             conn.commit()
             self._conn = conn
 
@@ -364,6 +372,34 @@ class Database:
 
         await self._run(_q, chat_id, lang_code)
         self.lang[chat_id] = lang_code
+
+    # AUTOPLAY METHODS
+    async def get_autoplay(self, chat_id: int) -> bool:
+        if chat_id not in self.autoplay:
+            def _q(conn: sqlite3.Connection, cid: int):
+                row = conn.execute(
+                    "SELECT autoplay FROM chats WHERE chat_id = ?", (cid,)
+                ).fetchone()
+                if row and row["autoplay"] is not None:
+                    return bool(row["autoplay"])
+                return config.AUTOPLAY_DEFAULT
+
+            self.autoplay[chat_id] = await self._run(_q, chat_id)
+        return self.autoplay[chat_id]
+
+    async def set_autoplay(self, chat_id: int, enabled: bool) -> None:
+        self.autoplay[chat_id] = enabled
+        def _q(conn: sqlite3.Connection, cid: int, flag: int):
+            conn.execute(
+                """
+                INSERT INTO chats (chat_id, autoplay) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET autoplay = excluded.autoplay
+                """,
+                (cid, flag),
+            )
+            conn.commit()
+
+        await self._run(_q, chat_id, int(enabled))
 
     async def get_lang(self, chat_id: int) -> str:
         if chat_id not in self.lang:

@@ -44,6 +44,8 @@ class Config:
 
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
         self.AUTO_END: bool = getenv("AUTO_END", "False").lower() == "true"
+        self.AUTOPLAY_DEFAULT: bool = getenv("AUTOPLAY_DEFAULT", "True").lower() == "true"
+        self.AUTOPLAY_MAX_CONSECUTIVE: int = max(1, int(getenv("AUTOPLAY_MAX_CONSECUTIVE", 15)))
     
         self.THUMB_GEN: bool = getenv("THUMB_GEN", "True").lower() == "true"
         self.VIDEO_PLAY: bool = getenv("VIDEO_PLAY", "True").lower() == "true"

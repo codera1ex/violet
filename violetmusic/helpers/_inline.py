@@ -46,6 +46,7 @@ class Inline:
                 [
                     self.ikb(text="🔁 Loop", callback_data=f"controls loop {chat_id}"),
                     self.ikb(text="🔀 Shuffle", callback_data=f"controls shuffle {chat_id}"),
+                    self.ikb(text="✨ Autoplay", callback_data=f"controls autoplay {chat_id}"),
                     self.ikb(text="📑 Queue", callback_data=f"controls queue {chat_id}"),
                     self.ikb(text="✖️", callback_data=f"controls close {chat_id}"),
                 ]
@@ -136,6 +137,7 @@ class Inline:
         cmd_delete: bool,
         language: str,
         chat_id: int,
+        autoplay: bool = True,
         from_start: bool = False,
     ) -> types.InlineKeyboardMarkup:
         rows = [
@@ -152,6 +154,16 @@ class Inline:
                     callback_data="settings",
                 ),
                 self.ikb(text=str(cmd_delete), callback_data="settings delete"),
+            ],
+            [
+                self.ikb(
+                    text="✨ Autoplay ➜",
+                    callback_data="settings",
+                ),
+                self.ikb(
+                    text="ON" if autoplay else "OFF",
+                    callback_data="settings autoplay",
+                ),
             ],
             [
                 self.ikb(

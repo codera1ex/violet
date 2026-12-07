@@ -124,6 +124,59 @@ class YouTube:
             return track
         return None
 
+    async def search_related(
+        self,
+        title: str,
+        channel_name: str | None = None,
+        exclude_ids: set[str] | None = None,
+        m_id: int = 0,
+        video: bool = False,
+    ) -> Track | None:
+        excluded = exclude_ids or set()
+        queries = []
+        clean_title = (title or "").strip()
+        clean_channel = (channel_name or "").strip()
+        if clean_title and clean_channel:
+            queries.append(f"{clean_title} {clean_channel}")
+        if clean_title:
+            queries.append(f"{clean_title} similar song")
+        if clean_channel:
+            queries.append(f"{clean_channel} top songs")
+
+        for query in queries:
+            try:
+                _search = VideosSearch(query, limit=8, with_live=False)
+                results = await _search.next()
+            except Exception:
+                continue
+
+            for data in (results or {}).get("result", []):
+                vid_id = data.get("id")
+                dur_str = data.get("duration")
+                if not vid_id or vid_id in excluded or not dur_str:
+                    continue
+                try:
+                    dur_sec = utils.to_seconds(dur_str)
+                except Exception:
+                    continue
+                if dur_sec <= 0 or dur_sec > config.DURATION_LIMIT:
+                    continue
+                thumbs = data.get("thumbnails") or [{}]
+                thumb_url = (thumbs[-1].get("url") or "").split("?")[0]
+                return Track(
+                    id=vid_id,
+                    channel_name=data.get("channel", {}).get("name"),
+                    duration=dur_str,
+                    duration_sec=dur_sec,
+                    message_id=m_id,
+                    title=(data.get("title") or "Unknown")[:25],
+                    thumbnail=thumb_url,
+                    url=data.get("link"),
+                    view_count=data.get("viewCount", {}).get("short"),
+                    video=video,
+                )
+        return None
+
     async def playlist(self, limit: int, user: str, url: str, video: bool) -> list[Track | None]:
         tracks = []
         try:

@@ -124,6 +124,13 @@ async def _controls(_, query: types.CallbackQuery):
                 else f"🔀 Not enough upcoming tracks to shuffle ({user})"
             )
 
+        elif action == "autoplay":
+            enabled = not await db.get_autoplay(chat_id)
+            await db.set_autoplay(chat_id, enabled)
+            state_label = "ON" if enabled else "OFF"
+            status = f"✨ Autoplay: {state_label}"
+            reply = f"✨ Autoplay turned <b>{state_label}</b> by {user}"
+
         elif action == "force":
             pos, media = queue.check_item(chat_id, args[3])
             if not media or pos == -1:
@@ -210,6 +217,7 @@ async def _ui_nav(_, query: types.CallbackQuery):
         admin_only = await db.get_play_mode(chat.id)
         cmd_delete = await db.get_cmd_delete(chat.id)
         _language = await db.get_lang(chat.id)
+        _autoplay = await db.get_autoplay(chat.id)
         return await utils.safe_edit_message(
             query.message,
             query.lang["start_settings"].format(chat.title),
@@ -219,6 +227,7 @@ async def _ui_nav(_, query: types.CallbackQuery):
                 cmd_delete,
                 _language,
                 chat.id,
+                autoplay=_autoplay,
                 from_start=True,
             ),
         )
@@ -311,6 +320,7 @@ async def _settings_cb(_, query: types.CallbackQuery):
     _admin = await db.get_play_mode(chat_id)
     _delete = await db.get_cmd_delete(chat_id)
     _language = await db.get_lang(chat_id)
+    _autoplay = await db.get_autoplay(chat_id)
 
     if cmd[1] == "delete":
         _delete = not _delete
@@ -318,6 +328,9 @@ async def _settings_cb(_, query: types.CallbackQuery):
     elif cmd[1] == "play":
         await db.set_play_mode(chat_id, _admin)
         _admin = not _admin
+    elif cmd[1] == "autoplay":
+        _autoplay = not _autoplay
+        await db.set_autoplay(chat_id, _autoplay)
     await utils.safe_edit_reply_markup(
         chat_id=chat_id,
         message_id=query.message.id,
@@ -327,5 +340,6 @@ async def _settings_cb(_, query: types.CallbackQuery):
             _delete,
             _language,
             chat_id,
+            autoplay=_autoplay,
         ),
     )

@@ -3,6 +3,7 @@
 
 
 import os
+from collections import defaultdict, deque
 from pathlib import Path
 
 from ntgcalls import (ConnectionNotFound, TelegramServerError,
@@ -21,6 +22,8 @@ from violetmusic.helpers import Media, Track, buttons, utils
 class TgCall(PyTgCalls):
     def __init__(self):
         self.clients = []
+        self._history: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=20))
+        self._consecutive_autoplay: dict[int, int] = defaultdict(int)
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -58,6 +61,7 @@ class TgCall(PyTgCalls):
         client = await db.get_assistant(chat_id)
         queued_items = queue.get_queue(chat_id)
         queue.clear(chat_id)
+        self._consecutive_autoplay.pop(chat_id, None)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
 
@@ -117,6 +121,12 @@ class TgCall(PyTgCalls):
             )
             if not seek_time:
                 media.time = 1
+                if media.id and (
+                    not self._history[chat_id] or self._history[chat_id][-1] != media.id
+                ):
+                    self._history[chat_id].append(media.id)
+                if media.user != "✨ Autoplay":
+                    self._consecutive_autoplay[chat_id] = 0
                 await db.add_call(chat_id)
                 from violetmusic.plugins.misc import schedule_prefetch
 
@@ -185,7 +195,49 @@ class TgCall(PyTgCalls):
         await self.play_media(chat_id, msg, media)
 
 
-    async def play_next(self, chat_id: int) -> None:
+    async def _has_human_listeners(self, chat_id: int) -> bool:
+        try:
+            client = await db.get_assistant(chat_id)
+            ub = await db.get_client(chat_id)
+            participants = await client.get_participants(chat_id)
+            ub_id = getattr(ub, "id", None)
+            return any(getattr(p, "user_id", None) != ub_id for p in participants)
+        except Exception:
+            return True
+
+    async def _try_autoplay(self, chat_id: int, last_media: Media | Track) -> bool:
+        if not await self._has_human_listeners(chat_id):
+            return False
+
+        next_track = await yt.search_related(
+            title=last_media.title or "",
+            channel_name=getattr(last_media, "channel_name", None),
+            exclude_ids=set(self._history[chat_id]),
+            video=last_media.video,
+        )
+        if not next_track:
+            return False
+
+        next_track.user = "✨ Autoplay"
+        self._consecutive_autoplay[chat_id] += 1
+        queue.add(chat_id, next_track)
+
+        msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
+        if not msg:
+            queue.clear(chat_id)
+            return False
+
+        next_track.file_path = await yt.download(next_track.id, video=next_track.video)
+        if not next_track.file_path:
+            await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
+            queue.clear(chat_id)
+            return False
+
+        next_track.message_id = msg.id
+        await self.play_media(chat_id, msg, next_track)
+        return True
+
+    async def play_next(self, chat_id: int, allow_autoplay: bool = True) -> None:
         if loop := await db.get_loop(chat_id):
             await db.set_loop(chat_id, loop - 1)
             return await self.replay(chat_id)
@@ -196,6 +248,19 @@ class TgCall(PyTgCalls):
             self.cleanup_file(finished.file_path)
 
         if not media:
+            if (
+                allow_autoplay
+                and finished
+                and finished.id
+                and finished.title
+                and await db.get_autoplay(chat_id)
+                and self._consecutive_autoplay[chat_id] < config.AUTOPLAY_MAX_CONSECUTIVE
+            ):
+                try:
+                    if await self._try_autoplay(chat_id, finished):
+                        return
+                except Exception as ex:
+                    logger.debug("Autoplay failed in %s: %s", chat_id, ex)
             return await self.stop(chat_id)
 
         try:
