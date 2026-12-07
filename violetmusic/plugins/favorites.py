@@ -34,7 +34,7 @@ def _build_favs_ui(
             f"❤️ <b>{user_name}'s Favorites</b>\n\n"
             "<blockquote>No saved tracks yet.\n"
             "Use <code>/like</code> or tap ❤️ on the player card to save tracks.</blockquote>",
-            ikm([[ikb(text="✖️ Close", callback_data="ui close")]]),
+            ikm([[ikb(text=utils.to_sans("✖️ Close"), callback_data="ui close")]]),
         )
 
     lines = [f"❤️ <b>{user_name}'s Favorites</b> ({len(favs)})\n"]
@@ -47,21 +47,21 @@ def _build_favs_ui(
         if is_group:
             rows.append(
                 [
-                    ikb(text=f"▶ {idx}. {title[:20]}", callback_data=f"fav play {vid}"),
+                    ikb(text=utils.to_sans(f"▶ {idx}. {title[:20]}"), callback_data=f"fav play {vid}"),
                     ikb(text="🗑", callback_data=f"fav del {vid}"),
                 ]
             )
         else:
             rows.append(
                 [
-                    ikb(text=f"{idx}. {title[:22]}", url=fav.get("url") or f"https://www.youtube.com/watch?v={vid}"),
+                    ikb(text=utils.to_sans(f"{idx}. {title[:22]}"), url=fav.get("url") or f"https://www.youtube.com/watch?v={vid}"),
                     ikb(text="🗑", callback_data=f"fav del {vid}"),
                 ]
             )
 
     if is_group:
-        rows.append([ikb(text="▶ Play All Favorites", callback_data="fav playall")])
-    rows.append([ikb(text="✖️ Close", callback_data="ui close")])
+        rows.append([ikb(text=utils.to_sans("▶ Play All Favorites"), callback_data="fav playall")])
+    rows.append([ikb(text=utils.to_sans("✖️ Close"), callback_data="ui close")])
     caption = "\n".join(lines[:1]) + "\n<blockquote>" + "\n".join(lines[1:]) + "</blockquote>"
     return caption, ikm(rows)
 

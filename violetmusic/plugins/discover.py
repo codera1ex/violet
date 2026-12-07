@@ -113,7 +113,7 @@ async def _discover(_, m: types.Message):
             rows.append(
                 [
                     types.InlineKeyboardButton(
-                        text=f"▶ {idx}. {tr.title[:24]}",
+                        text=utils.to_sans(f"▶ {idx}. {tr.title[:24]}"),
                         callback_data=f"disc {sent.id} {idx - 1}",
                     )
                 ]
@@ -122,12 +122,12 @@ async def _discover(_, m: types.Message):
             rows.append(
                 [
                     types.InlineKeyboardButton(
-                        text=f"🎵 {idx}. {tr.title[:24]}",
+                        text=utils.to_sans(f"🎵 {idx}. {tr.title[:24]}"),
                         url=tr.url,
                     )
                 ]
             )
-    rows.append([types.InlineKeyboardButton(text="✖️ Close", callback_data="ui close")])
+    rows.append([types.InlineKeyboardButton(text=utils.to_sans("✖️ Close"), callback_data="ui close")])
 
     text = lines[0] + "\n<blockquote>" + "\n".join(lines[1:]) + "</blockquote>"
     await utils.safe_edit_message(

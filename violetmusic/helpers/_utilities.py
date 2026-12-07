@@ -13,9 +13,20 @@ from pyrogram import enums, errors, types
 from violetmusic import app
 
 
+_SANS_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "𝖠𝖡𝖢𝖣𝖤𝖥𝖦𝖧𝖨𝖩𝖪𝖫𝖬𝖭𝖮𝖯𝖰𝖱𝖲𝖳𝖴𝖵𝖶𝖷𝖸𝖹"
+    "𝖺𝖻𝖼𝖽𝖾𝖿𝗀𝗁𝗂𝗃𝗄𝗅𝗆𝗇𝗈𝗉𝗊𝗋𝗌𝗍𝗎𝗏𝗐𝗑𝗒𝗓",
+)
+
+
 class Utilities:
     def __init__(self):
         self._chat_locks: dict[int, asyncio.Lock] = {}
+
+    @staticmethod
+    def to_sans(text: str) -> str:
+        return (text or "").translate(_SANS_TRANS)
 
     def get_chat_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
