@@ -29,6 +29,7 @@ class TgCall(PyTgCalls):
         self._consecutive_autoplay: dict[int, int] = defaultdict(int)
         self._staged_autoplay: dict[int, Track] = {}
         self._autoplay_prefetch_tasks: dict[int, asyncio.Task] = {}
+        self._skip_votes: dict[int, set[int]] = defaultdict(set)
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -130,12 +131,31 @@ class TgCall(PyTgCalls):
             )
         )
 
+    async def add_skip_vote(self, chat_id: int, user_id: int) -> tuple[bool, int, int]:
+        human_count = 1
+        try:
+            client = await db.get_assistant(chat_id)
+            ub = await db.get_client(chat_id)
+            participants = await client.get_participants(chat_id)
+            ub_id = getattr(ub, "id", None)
+            counted = sum(1 for p in participants if getattr(p, "user_id", None) != ub_id)
+            if counted > 0:
+                human_count = counted
+        except Exception:
+            human_count = 1
+
+        required = max(1, (human_count // 2) + 1) if human_count > 1 else 1
+        self._skip_votes[chat_id].add(user_id)
+        current = len(self._skip_votes[chat_id])
+        return current >= required, current, required
+
     async def stop(self, chat_id: int) -> None:
         client = await db.get_assistant(chat_id)
         queued_items = queue.get_queue(chat_id)
         queue.clear(chat_id)
         self.invalidate_autoplay(chat_id)
         self._consecutive_autoplay.pop(chat_id, None)
+        self._skip_votes.pop(chat_id, None)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
 
@@ -273,6 +293,7 @@ class TgCall(PyTgCalls):
 
             if not seek_time:
                 media.time = 1
+                self._skip_votes.pop(chat_id, None)
                 if media.id and (
                     not self._history[chat_id] or self._history[chat_id][-1] != media.id
                 ):

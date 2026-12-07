@@ -20,19 +20,19 @@ HELP_TEXTS: dict[str, str] = {
         "• <code>/play &lt;song/url&gt;</code> — Stream audio in VC\n"
         "• <code>/vplay &lt;song/url&gt;</code> — Stream video in VC\n"
         "• <code>/playforce</code> / <code>/vplayforce</code> — Play immediately\n"
-        "• <code>/pause</code> | <code>/resume</code> — Pause or resume\n"
-        "• <code>/skip</code> | <code>/stop</code> — Skip track or end VC\n"
-        "• <code>/seek &lt;sec&gt;</code> | <code>/seekback &lt;sec&gt;</code> — Seek\n"
+        "• <code>/pause</code> | <code>/resume</code> | <code>/replay</code> — Control track\n"
+        "• <code>/skip</code> | <code>/voteskip</code> | <code>/stop</code> — Skip or end\n"
+        "• <code>/seek &lt;sec|+15|-15|1:15&gt;</code> — Seek position\n"
         "• <code>/loop &lt;0-10&gt;</code> — Loop current track"
         "</blockquote>"
     ),
     "queue": (
-        '<tg-emoji emoji-id="5420315771991497307">📑</tg-emoji> <b>Queue Management</b>\n\n'
+        '<tg-emoji emoji-id="5420315771991497307">📑</tg-emoji> <b>Queue, Favorites &amp; Vibe</b>\n\n'
         "<blockquote>"
         "• <code>/queue</code> | <code>/playing</code> — View active queue\n"
-        "• <code>/shuffle</code> — Shuffle upcoming tracks\n"
-        "• <code>/clear</code> — Clear upcoming queue\n"
-        "• <code>/jump &lt;pos&gt;</code> — Jump to queue position"
+        "• <code>/shuffle</code> | <code>/clear</code> | <code>/jump &lt;pos&gt;</code> — Queue tools\n"
+        "• <code>/like</code> | <code>/favorites</code> | <code>/playfavs</code> — Saved tracks\n"
+        "• <code>/mystats</code> | <code>/vibe</code> | <code>/discover</code> — Streak &amp; mix"
         "</blockquote>"
     ),
     "admin": (

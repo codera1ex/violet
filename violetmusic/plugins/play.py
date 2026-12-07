@@ -88,6 +88,20 @@ async def play_hndlr(
     if await db.is_logger():
         await utils.play_log(m, sent.link, file.title, file.duration)
 
+    if m.from_user and file.id:
+        ctx = f"{file.title or ''} {getattr(file, 'channel_name', '') or ''}"
+        asyncio.create_task(
+            db.record_listen(
+                user_id=m.from_user.id,
+                chat_id=m.chat.id,
+                video_id=file.id,
+                title=file.title or "Unknown",
+                channel_name=getattr(file, "channel_name", "") or "",
+                mood=yt.detect_mood(ctx),
+                language=yt.detect_language(ctx),
+            )
+        )
+
     file.user = mention
     async with utils.get_chat_lock(m.chat.id):
         if force:

@@ -39,6 +39,7 @@ class Inline:
                     self.ikb(text="▷", callback_data=f"controls resume {chat_id}"),
                     self.ikb(text="II", callback_data=f"controls pause {chat_id}"),
                     self.ikb(text="‣‣I", callback_data=f"controls skip {chat_id}"),
+                    self.ikb(text="❤️", callback_data=f"controls like {chat_id}"),
                     self.ikb(text="▢", callback_data=f"controls stop {chat_id}"),
                 ]
             )

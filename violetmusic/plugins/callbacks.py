@@ -20,12 +20,23 @@ async def cancel_dl(_, query: types.CallbackQuery):
 
 @app.on_callback_query(filters.regex(r"^controls") & ~app.bl_users)
 @lang.language()
-@can_manage_vc
 async def _controls(_, query: types.CallbackQuery):
     args = query.data.split()
     action, chat_id = args[1], int(args[2])
     qaction = len(args) == 4
     user = query.from_user.mention
+    user_id = query.from_user.id
+
+    is_privileged = (
+        user_id in app.sudoers
+        or await db.is_auth(chat_id, user_id)
+        or user_id in await db.get_admins(chat_id)
+    )
+
+    if action in ("pause", "resume", "stop", "loop", "shuffle", "autoplay", "replay", "force", "close") and not is_privileged:
+        return await utils.safe_answer_callback(
+            query, query.lang["user_no_perms"], show_alert=True
+        )
 
     if action == "close":
         await utils.safe_answer_callback(query)
@@ -50,6 +61,32 @@ async def _controls(_, query: types.CallbackQuery):
     if action == "status":
         return await utils.safe_answer_callback(query)
 
+    if action == "like":
+        media = queue.get_current(chat_id)
+        if not media or not media.id:
+            return await utils.safe_answer_callback(
+                query, query.lang["not_playing"], show_alert=True
+            )
+        added = await db.toggle_favorite(
+            user_id,
+            {
+                "video_id": media.id,
+                "title": media.title or "Unknown",
+                "duration": media.duration or "00:00",
+                "duration_sec": media.duration_sec or 0,
+                "channel_name": getattr(media, "channel_name", "") or "",
+                "url": media.url or "",
+                "thumbnail": getattr(media, "thumbnail", "") or "",
+                "video": media.video,
+            },
+        )
+        msg_txt = (
+            f"❤️ Saved '{media.title[:30]}' to your favorites!"
+            if added
+            else f"💔 Removed '{media.title[:30]}' from favorites."
+        )
+        return await utils.safe_answer_callback(query, msg_txt, show_alert=True)
+
     if action == "queue":
         items = queue.get_queue(chat_id)
         if not items:
@@ -64,6 +101,49 @@ async def _controls(_, query: types.CallbackQuery):
         return await utils.safe_answer_callback(
             query, "\n".join(lines)[:200], show_alert=True
         )
+
+    if action in ("skip", "voteskip") and (not is_privileged or action == "voteskip"):
+        async with utils.get_chat_lock(chat_id):
+            if not await db.get_call(chat_id):
+                return await utils.safe_answer_callback(
+                    query, query.lang["not_playing"], show_alert=True
+                )
+            reached, current, required = await anon.add_skip_vote(chat_id, user_id)
+            if not reached:
+                await utils.safe_answer_callback(
+                    query,
+                    f"🗳 Vote skip: {current}/{required} votes",
+                    show_alert=False,
+                )
+                raw_text = (
+                    query.message.caption.html
+                    if query.message.caption
+                    else (query.message.text.html if query.message.text else "")
+                )
+                mtext = re.sub(
+                    r"\n\n<blockquote>.*?</blockquote>",
+                    "",
+                    raw_text,
+                    flags=re.DOTALL,
+                )
+                return await utils.safe_edit_message(
+                    query.message,
+                    f"{mtext}\n\n<blockquote>🗳 Vote skip: <b>{current}/{required}</b> ({user})</blockquote>",
+                    reply_markup=buttons.controls(
+                        chat_id, status=f"🗳 Skip Vote: {current}/{required}"
+                    ),
+                )
+            await utils.safe_answer_callback(query)
+            await anon.play_next(chat_id)
+            await utils.safe_send(
+                chat_id,
+                f"⏭ Vote skip passed (<b>{current}/{required}</b>)!\nSkipped by: {user}",
+            )
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+            return
 
     await utils.safe_answer_callback(query)
 

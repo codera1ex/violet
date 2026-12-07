@@ -4,6 +4,7 @@
 import asyncio
 import sqlite3
 import threading
+from datetime import date, timedelta
 from pathlib import Path
 from random import randint
 from time import time
@@ -89,6 +90,35 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_media_cache_expires_at
                     ON media_cache (expires_at);
+                CREATE TABLE IF NOT EXISTS user_favorites (
+                    user_id INTEGER NOT NULL,
+                    video_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    duration TEXT NOT NULL DEFAULT '00:00',
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    thumbnail TEXT NOT NULL DEFAULT '',
+                    video INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (user_id, video_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_favorites_user_created
+                    ON user_favorites (user_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS user_listens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    video_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    mood TEXT NOT NULL DEFAULT 'neutral',
+                    language TEXT NOT NULL DEFAULT 'english_other',
+                    played_date TEXT NOT NULL,
+                    played_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_listens_user_date
+                    ON user_listens (user_id, played_date DESC);
                 """
             )
             cols = {
@@ -627,6 +657,227 @@ class Database:
             return [dict(row) for row in rows]
 
         return await self._run(_q)
+
+    # USER FAVORITES METHODS
+    async def is_favorite(self, user_id: int, video_id: str) -> bool:
+        def _q(conn: sqlite3.Connection, uid: int, vid: str) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM user_favorites WHERE user_id = ? AND video_id = ?",
+                (uid, vid),
+            ).fetchone()
+            return row is not None
+
+        return await self._run(_q, user_id, video_id)
+
+    async def add_favorite(self, user_id: int, track: dict) -> None:
+        now = time()
+        def _q(conn: sqlite3.Connection, uid: int, t: dict, ts: float):
+            conn.execute(
+                """
+                INSERT INTO user_favorites (
+                    user_id, video_id, title, duration, duration_sec,
+                    channel_name, url, thumbnail, video, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, video_id) DO UPDATE SET
+                    title = excluded.title,
+                    duration = excluded.duration,
+                    duration_sec = excluded.duration_sec,
+                    channel_name = excluded.channel_name,
+                    url = excluded.url,
+                    thumbnail = excluded.thumbnail,
+                    video = excluded.video
+                """,
+                (
+                    uid,
+                    t["video_id"],
+                    t.get("title") or "Unknown",
+                    t.get("duration") or "00:00",
+                    int(t.get("duration_sec") or 0),
+                    t.get("channel_name") or "",
+                    t.get("url") or "",
+                    t.get("thumbnail") or "",
+                    int(bool(t.get("video"))),
+                    ts,
+                ),
+            )
+            conn.commit()
+
+        await self._run(_q, user_id, track, now)
+
+    async def remove_favorite(self, user_id: int, video_id: str) -> bool:
+        def _q(conn: sqlite3.Connection, uid: int, vid: str) -> bool:
+            cur = conn.execute(
+                "DELETE FROM user_favorites WHERE user_id = ? AND video_id = ?",
+                (uid, vid),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+        return await self._run(_q, user_id, video_id)
+
+    async def toggle_favorite(self, user_id: int, track: dict) -> bool:
+        if await self.is_favorite(user_id, track["video_id"]):
+            await self.remove_favorite(user_id, track["video_id"])
+            return False
+        await self.add_favorite(user_id, track)
+        return True
+
+    async def get_favorites(self, user_id: int, limit: int = 25) -> list[dict]:
+        def _q(conn: sqlite3.Connection, uid: int, lim: int) -> list[dict]:
+            rows = conn.execute(
+                """
+                SELECT video_id, title, duration, duration_sec, channel_name,
+                       url, thumbnail, video, created_at
+                FROM user_favorites
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (uid, lim),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._run(_q, user_id, limit)
+
+    # USER LISTENS & STREAK METHODS
+    async def record_listen(
+        self,
+        user_id: int,
+        chat_id: int,
+        video_id: str,
+        title: str,
+        channel_name: str,
+        mood: str,
+        language: str,
+    ) -> None:
+        if not user_id or not video_id:
+            return
+        now = time()
+        today_str = date.today().isoformat()
+
+        def _q(
+            conn: sqlite3.Connection,
+            uid: int,
+            cid: int,
+            vid: str,
+            ttl: str,
+            ch: str,
+            md: str,
+            lg: str,
+            d_str: str,
+            ts: float,
+        ):
+            conn.execute(
+                """
+                INSERT INTO user_listens (
+                    user_id, chat_id, video_id, title, channel_name,
+                    mood, language, played_date, played_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uid, cid, vid, ttl, ch, md, lg, d_str, ts),
+            )
+            conn.commit()
+
+        await self._run(
+            _q,
+            user_id,
+            chat_id,
+            video_id,
+            title or "Unknown",
+            channel_name or "",
+            mood or "neutral",
+            language or "english_other",
+            today_str,
+            now,
+        )
+
+    async def get_user_stats(self, user_id: int) -> dict:
+        def _q(conn: sqlite3.Connection, uid: int) -> dict:
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM user_listens WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            total_plays = int(total_row["cnt"]) if total_row else 0
+
+            mood_row = conn.execute(
+                """
+                SELECT mood, COUNT(*) AS cnt
+                FROM user_listens
+                WHERE user_id = ?
+                GROUP BY mood
+                ORDER BY cnt DESC
+                LIMIT 1
+                """,
+                (uid,),
+            ).fetchone()
+            top_mood = mood_row["mood"] if mood_row else "neutral"
+
+            lang_row = conn.execute(
+                """
+                SELECT language, COUNT(*) AS cnt
+                FROM user_listens
+                WHERE user_id = ?
+                GROUP BY language
+                ORDER BY cnt DESC
+                LIMIT 1
+                """,
+                (uid,),
+            ).fetchone()
+            top_language = lang_row["language"] if lang_row else "english_other"
+
+            artist_row = conn.execute(
+                """
+                SELECT channel_name, COUNT(*) AS cnt
+                FROM user_listens
+                WHERE user_id = ? AND channel_name != ''
+                GROUP BY channel_name
+                ORDER BY cnt DESC
+                LIMIT 1
+                """,
+                (uid,),
+            ).fetchone()
+            top_artist = artist_row["channel_name"] if artist_row else "N/A"
+
+            date_rows = conn.execute(
+                """
+                SELECT DISTINCT played_date
+                FROM user_listens
+                WHERE user_id = ?
+                ORDER BY played_date DESC
+                """,
+                (uid,),
+            ).fetchall()
+            played_dates = {row["played_date"] for row in date_rows}
+
+            streak = 0
+            today = date.today()
+            cursor = today if today.isoformat() in played_dates else (today - timedelta(days=1))
+            while cursor.isoformat() in played_dates:
+                streak += 1
+                cursor -= timedelta(days=1)
+
+            recent_rows = conn.execute(
+                """
+                SELECT video_id, title, channel_name, mood, language
+                FROM user_listens
+                WHERE user_id = ?
+                ORDER BY played_at DESC
+                LIMIT 20
+                """,
+                (uid,),
+            ).fetchall()
+            recent = [dict(r) for r in recent_rows]
+
+            return {
+                "total_plays": total_plays,
+                "streak": streak,
+                "top_mood": top_mood,
+                "top_language": top_language,
+                "top_artist": top_artist,
+                "recent": recent,
+            }
+
+        return await self._run(_q, user_id)
 
     async def load_cache(self) -> None:
         await self.get_chats()
