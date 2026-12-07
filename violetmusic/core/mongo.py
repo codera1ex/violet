@@ -34,6 +34,7 @@ class Database:
         self.chats = []
         self.lang = {}
         self.users = []
+        self.maintenance_mode: bool | None = None
 
     def _connect_sync(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,6 +76,10 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_blacklisted_is_chat
                     ON blacklisted (is_chat);
                 CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bot_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
@@ -531,6 +536,50 @@ class Database:
             return [row["user_id"] for row in rows]
 
         return await self._run(_q)
+
+    async def add_sudoer(self, user_id: int) -> None:
+        await self.add_sudo(user_id)
+
+    async def remove_sudoer(self, user_id: int) -> None:
+        await self.del_sudo(user_id)
+
+    async def get_served_chats(self) -> list[int]:
+        return await self.get_chats()
+
+    async def get_served_users(self) -> list[int]:
+        return await self.get_users()
+
+    async def get_maintenance_mode(self) -> bool:
+        if self.maintenance_mode is None:
+            def _q(conn: sqlite3.Connection) -> bool:
+                row = conn.execute(
+                    "SELECT value FROM bot_settings WHERE key = ?",
+                    ("maintenance_mode",),
+                ).fetchone()
+                return row["value"] == "1" if row else False
+
+            self.maintenance_mode = await self._run(_q)
+        return self.maintenance_mode
+
+    async def set_maintenance_mode(self, enabled: bool) -> None:
+        self.maintenance_mode = enabled
+        def _q(conn: sqlite3.Connection, val: str):
+            conn.execute(
+                """
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("maintenance_mode", val),
+            )
+            conn.commit()
+
+        await self._run(_q, "1" if enabled else "0")
+
+    async def wal_checkpoint(self) -> None:
+        def _q(conn: sqlite3.Connection):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+        await self._run(_q)
 
     # USER METHODS
     async def is_user(self, user_id: int) -> bool:

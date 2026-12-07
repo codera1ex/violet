@@ -92,6 +92,23 @@ def _build_fsub_markup(join_url: str) -> types.InlineKeyboardMarkup:
     )
 
 
+@app.on_message(~filters.bot & ~filters.service, group=-2)
+async def _maintenance_guard(_, m: types.Message):
+    if not await db.get_maintenance_mode():
+        return
+    if not m.from_user or m.from_user.is_bot:
+        return
+    if m.from_user.id == config.OWNER_ID or m.from_user.id in app.sudoers:
+        return
+    is_cmd = bool(m.text and m.text.startswith("/"))
+    if m.chat.type == enums.ChatType.PRIVATE or is_cmd:
+        await m.reply_text(
+            "🛠 <b>Maintenance Mode</b>\n\n"
+            f"{app.name} is currently under maintenance. Please try again shortly."
+        )
+        raise StopPropagation
+
+
 @app.on_message(filters.private & ~filters.bot & ~filters.service, group=-1)
 async def _dm_force_join(_, m: types.Message):
     if not m.from_user or m.from_user.is_bot:
