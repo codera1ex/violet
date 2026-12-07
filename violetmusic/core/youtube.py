@@ -44,6 +44,7 @@ class YouTube:
         self.cookie_dir = "violetmusic/cookies"
         self.warned = False
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
+        self._inflight_downloads = self._inflight
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._search_cache = self._metadata_cache
@@ -312,8 +313,8 @@ class YouTube:
                 "quiet": True,
                 "no_warnings": True,
                 "extract_flat": True,
-                "playlistend": 15,
-                "socket_timeout": 10,
+                "playlistend": 10,
+                "socket_timeout": 3,
                 "nocheckcertificate": True,
                 "cookiefile": cookie,
             }
@@ -327,7 +328,10 @@ class YouTube:
                     except Exception:
                         return None
 
-            rd_info = await asyncio.to_thread(_fetch_rd)
+            try:
+                rd_info = await asyncio.wait_for(asyncio.to_thread(_fetch_rd), timeout=2.5)
+            except asyncio.TimeoutError:
+                rd_info = None
             for idx, entry in enumerate((rd_info or {}).get("entries") or []):
                 if not entry:
                     continue
@@ -360,11 +364,7 @@ class YouTube:
                     rank_bonus=max(0, 8 - idx // 2),
                 )
 
-        has_good_mood = any(
-            self.detect_mood(f"{t.title or ''} {t.channel_name or ''}") == curr_mood
-            for t, _ in candidates
-        )
-        if len(candidates) < 4 or (curr_mood != "neutral" and not has_good_mood):
+        if len(candidates) < 2:
             queries = []
             clean_title = self.normalize_title(title) or (title or "").strip()
             clean_channel = (channel_name or "").strip()
@@ -379,42 +379,54 @@ class YouTube:
                 if clean_title:
                     queries.append(f"{clean_title} mix")
 
-            for query in queries:
-                try:
-                    _search = VideosSearch(query, limit=10, with_live=False)
-                    results = await _search.next()
-                except Exception:
-                    continue
+            async def _run_search(q: str):
+                _search = VideosSearch(q, limit=10, with_live=False)
+                return await _search.next()
 
-                for data in (results or {}).get("result", []):
-                    vid_id = data.get("id")
-                    dur_str = data.get("duration")
-                    raw_title = data.get("title") or ""
-                    if not vid_id or vid_id in excluded_ids or not dur_str:
-                        continue
-                    try:
-                        dur_sec = utils.to_seconds(dur_str)
-                    except Exception:
-                        continue
-                    if dur_sec <= 0 or dur_sec > config.DURATION_LIMIT:
-                        continue
-                    thumbs = data.get("thumbnails") or [{}]
-                    thumb_url = (thumbs[-1].get("url") or "").split("?")[0]
-                    _add_candidate(
-                        Track(
-                            id=vid_id,
-                            channel_name=data.get("channel", {}).get("name"),
-                            duration=dur_str,
-                            duration_sec=dur_sec,
-                            message_id=m_id,
-                            title=raw_title[:25],
-                            thumbnail=thumb_url,
-                            url=data.get("link"),
-                            view_count=data.get("viewCount", {}).get("short"),
-                            video=video,
+            if queries:
+                try:
+                    batch_results = await asyncio.wait_for(
+                        asyncio.gather(
+                            *[_run_search(q) for q in queries[:2]],
+                            return_exceptions=True,
                         ),
-                        rank_bonus=0,
+                        timeout=2.5,
                     )
+                except asyncio.TimeoutError:
+                    batch_results = []
+
+                for results in batch_results:
+                    if isinstance(results, Exception) or not isinstance(results, dict):
+                        continue
+                    for data in results.get("result", []):
+                        vid_id = data.get("id")
+                        dur_str = data.get("duration")
+                        raw_title = data.get("title") or ""
+                        if not vid_id or vid_id in excluded_ids or not dur_str:
+                            continue
+                        try:
+                            dur_sec = utils.to_seconds(dur_str)
+                        except Exception:
+                            continue
+                        if dur_sec <= 0 or dur_sec > config.DURATION_LIMIT:
+                            continue
+                        thumbs = data.get("thumbnails") or [{}]
+                        thumb_url = (thumbs[-1].get("url") or "").split("?")[0]
+                        _add_candidate(
+                            Track(
+                                id=vid_id,
+                                channel_name=data.get("channel", {}).get("name"),
+                                duration=dur_str,
+                                duration_sec=dur_sec,
+                                message_id=m_id,
+                                title=raw_title[:25],
+                                thumbnail=thumb_url,
+                                url=data.get("link"),
+                                view_count=data.get("viewCount", {}).get("short"),
+                                video=video,
+                            ),
+                            rank_bonus=0,
+                        )
 
         if not candidates:
             return None
@@ -813,15 +825,18 @@ class YouTube:
         use_prefetch_sem: bool = False,
     ) -> str | None:
         if not video:
-            from violetmusic.helpers._media_cache import get_valid_cached_audio
+            from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR, get_valid_cached_audio
 
+            opus_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
+            if opus_path.is_file() and opus_path.stat().st_size > 10240:
+                return str(opus_path)
             if cached_audio := await get_valid_cached_audio(f"{video_id}:audio"):
                 return cached_audio
         elif cached := self._find_cached_file(video_id, video):
             return cached
 
         key = (video_id, video)
-        task = self._inflight.get(key)
+        task = self._inflight_downloads.get(key)
         if task is None or task.done():
             task = asyncio.create_task(
                 self._download_impl(
@@ -832,11 +847,11 @@ class YouTube:
                     use_prefetch_sem=use_prefetch_sem,
                 )
             )
-            self._inflight[key] = task
+            self._inflight_downloads[key] = task
             task.add_done_callback(
                 lambda done_task, k=key: (
-                    self._inflight.pop(k, None)
-                    if self._inflight.get(k) is done_task
+                    self._inflight_downloads.pop(k, None)
+                    if self._inflight_downloads.get(k) is done_task
                     else None
                 )
             )
@@ -903,7 +918,7 @@ class YouTube:
             else:
                 ydl_opts = {
                     **base_opts,
-                    "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
+                    "format": "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
                 }
 
             extracted_meta: dict[str, str] = {"title": title, "artist": artist}

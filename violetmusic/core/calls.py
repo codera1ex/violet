@@ -203,7 +203,9 @@ class TgCall(PyTgCalls):
         except Exception:
             pass
 
-    async def resolve_playable_path(self, media: Media | Track) -> str | None:
+    async def resolve_playable_path(
+        self, media: Media | Track, use_prefetch_sem: bool = False
+    ) -> str | None:
         t0 = time.perf_counter()
         if media.file_path:
             return media.file_path
@@ -211,45 +213,58 @@ class TgCall(PyTgCalls):
             return None
 
         if not media.video:
-            from violetmusic.helpers._media_cache import get_valid_cached_audio
+            from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR, get_valid_cached_audio
 
-            if cached := await get_valid_cached_audio(f"{media.id}:audio"):
+            opus_path = CACHE_AUDIO_DIR / f"{media.id}.opus"
+            if opus_path.is_file() and opus_path.stat().st_size > 10240:
+                elapsed = (time.perf_counter() - t0) * 1000
+                record_cache_hit()
+                record_metric("resolve_ms", elapsed)
                 logger.info(
                     "resolve_playable_path cache_hit (%s) in %.0fms",
                     media.id,
-                    (time.perf_counter() - t0) * 1000,
+                    elapsed,
+                )
+                return str(opus_path)
+
+            if cached := await get_valid_cached_audio(f"{media.id}:audio"):
+                elapsed = (time.perf_counter() - t0) * 1000
+                record_cache_hit()
+                record_metric("resolve_ms", elapsed)
+                logger.info(
+                    "resolve_playable_path cache_hit (%s) in %.0fms",
+                    media.id,
+                    elapsed,
                 )
                 return cached
         elif cached := yt._find_cached_file(media.id, media.video):
+            elapsed = (time.perf_counter() - t0) * 1000
+            record_cache_hit()
+            record_metric("resolve_ms", elapsed)
             logger.info(
                 "resolve_playable_path video_cache_hit (%s) in %.0fms",
                 media.id,
-                (time.perf_counter() - t0) * 1000,
+                elapsed,
             )
             return cached
 
+        record_cache_miss()
         track_title = media.title or ""
         track_artist = getattr(media, "channel_name", "") or ""
-        stream_url = await yt.get_stream_url(media.id, video=media.video)
-        if stream_url:
-            if not media.video:
-                yt.schedule_background_cache(
-                    media.id, title=track_title, artist=track_artist
-                )
-            logger.info(
-                "resolve_playable_path stream_url (%s) in %.0fms",
-                media.id,
-                (time.perf_counter() - t0) * 1000,
-            )
-            return stream_url
-
         local_path = await yt.download(
-            media.id, video=media.video, title=track_title, artist=track_artist
-        )
-        logger.info(
-            "resolve_playable_path fallback_dl (%s) in %.0fms",
             media.id,
-            (time.perf_counter() - t0) * 1000,
+            video=media.video,
+            title=track_title,
+            artist=track_artist,
+            use_prefetch_sem=use_prefetch_sem,
+        )
+        elapsed = (time.perf_counter() - t0) * 1000
+        if local_path:
+            record_metric("resolve_ms", elapsed)
+        logger.info(
+            "resolve_playable_path disk_dl (%s) in %.0fms",
+            media.id,
+            elapsed,
         )
         return local_path
 
@@ -297,17 +312,22 @@ class TgCall(PyTgCalls):
             )
 
         try:
-            t_play = time.perf_counter()
+            source_label = "url" if is_remote else "disk"
+            stream = _build_stream(media.file_path, is_remote)
+            prep_ms = (time.perf_counter() - t0) * 1000
+            tgcalls_play_ms = 0.0
             async with self.get_vc_join_lock(chat_id):
                 if self.get_generation(chat_id) != expected_gen:
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
+                t_tgcalls = time.perf_counter()
                 try:
                     await client.play(
                         chat_id=chat_id,
-                        stream=_build_stream(media.file_path, is_remote),
+                        stream=stream,
                         config=types.GroupCallConfig(auto_start=False),
                     )
+                    tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
                 except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
                     raise
                 except Exception as stream_err:
@@ -329,14 +349,16 @@ class TgCall(PyTgCalls):
                     if not local_path or self.get_generation(chat_id) != expected_gen:
                         raise
                     media.file_path = local_path
+                    source_label = "disk"
+                    t_tgcalls = time.perf_counter()
                     await client.play(
                         chat_id=chat_id,
                         stream=_build_stream(local_path, False),
                         config=types.GroupCallConfig(auto_start=False),
                     )
+                    tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
             self._assistant_vc_connected.add(chat_id)
-            play_ms = (time.perf_counter() - t_play) * 1000
-            record_metric("vc_join_ms", play_ms)
+            record_metric("vc_join_ms", tgcalls_play_ms)
             if cmd_start_ts is not None:
                 record_metric("cmd_to_audio_ms", (time.perf_counter() - cmd_start_ts) * 1000.0)
 
@@ -363,10 +385,12 @@ class TgCall(PyTgCalls):
 
                     schedule_prefetch(chat_id, lookahead=1)
                 logger.info(
-                    "play_media chat=%s id=%s client_play=%.0fms total=%.0fms",
+                    "play_media chat=%s id=%s source=%s prep=%.0fms tgcalls_play=%.0fms total=%.0fms",
                     chat_id,
                     media.id,
-                    play_ms,
+                    source_label,
+                    prep_ms,
+                    tgcalls_play_ms,
                     (time.perf_counter() - t0) * 1000,
                 )
 

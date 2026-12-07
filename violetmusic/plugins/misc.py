@@ -39,17 +39,11 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 1) -> None:
             if not track or track.file_path or not track.id or track.user == "✨ Autoplay":
                 continue
             try:
-                stream_url = await yt.get_stream_url(
-                    track.id, video=track.video, use_prefetch_sem=True
+                local_path = await anon.resolve_playable_path(
+                    track, use_prefetch_sem=True
                 )
-                if stream_url:
-                    track.file_path = stream_url
-                    if not track.video:
-                        yt.schedule_background_cache(
-                            track.id,
-                            title=track.title or "",
-                            artist=getattr(track, "channel_name", "") or "",
-                        )
+                if local_path:
+                    track.file_path = local_path
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
