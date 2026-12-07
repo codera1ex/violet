@@ -137,7 +137,7 @@ async def play_hndlr(
                     )
                 from violetmusic.plugins.misc import schedule_prefetch
 
-                schedule_prefetch(m.chat.id, lookahead=2)
+                schedule_prefetch(m.chat.id, lookahead=1)
                 return
 
         if not file.file_path:
@@ -164,4 +164,4 @@ async def play_hndlr(
         )
         from violetmusic.plugins.misc import schedule_prefetch
 
-        schedule_prefetch(m.chat.id, lookahead=2)
+        schedule_prefetch(m.chat.id, lookahead=1)

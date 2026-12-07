@@ -165,7 +165,7 @@ async def _play_or_show_vibe(
         pos = queue.add(chat_id, track)
         if pos != 0 or is_active:
             anon.invalidate_autoplay(chat_id)
-            schedule_prefetch(chat_id, lookahead=2)
+            schedule_prefetch(chat_id, lookahead=1)
             return await utils.safe_edit_message(
                 target_msg,
                 f"🎧 <b>{vibe['label']}</b> · Queued #{pos}\n"
@@ -377,7 +377,7 @@ async def _discover_cb(_, query: types.CallbackQuery):
         pos = queue.add(chat_id, track)
         if pos != 0 or is_active:
             anon.invalidate_autoplay(chat_id)
-            schedule_prefetch(chat_id, lookahead=2)
+            schedule_prefetch(chat_id, lookahead=1)
             return await utils.safe_edit_message(
                 status_msg,
                 query.lang["play_queued"].format(

@@ -23,13 +23,13 @@ def cancel_prefetch_tasks() -> None:
     _prefetch_tasks.clear()
 
 
-async def _prefetch_upcoming(chat_id: int, lookahead: int = 2) -> None:
+async def _prefetch_upcoming(chat_id: int, lookahead: int = 1) -> None:
     try:
         upcoming = queue.get_queue(chat_id)[1 : 1 + lookahead]
         for track in upcoming:
             if not await db.get_call(chat_id):
                 break
-            if not track or track.file_path or not track.id:
+            if not track or track.file_path or not track.id or track.user == "✨ Autoplay":
                 continue
             try:
                 track.file_path = await yt.download(
@@ -48,7 +48,9 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 2) -> None:
         logger.debug("Prefetch loop error in %s: %s", chat_id, ex)
 
 
-def schedule_prefetch(chat_id: int, lookahead: int = 2) -> None:
+def schedule_prefetch(chat_id: int, lookahead: int = 1) -> None:
+    if len(queue.get_queue(chat_id)) <= 1:
+        return
     task = _prefetch_tasks.get(chat_id)
     if task is not None and not task.done():
         return
@@ -117,8 +119,8 @@ async def update_timer(length=10):
                 if not media or not media.duration_sec or not media.time:
                     continue
                 remaining = media.duration_sec - media.time
-                if remaining <= 30:
-                    schedule_prefetch(chat_id, lookahead=2)
+                if remaining <= 30 and len(queue.get_queue(chat_id)) > 1:
+                    schedule_prefetch(chat_id, lookahead=1)
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -128,7 +128,8 @@ async def _enqueue_tracks(
 
         if added_count > 0:
             anon.invalidate_autoplay(chat_id)
-            schedule_prefetch(chat_id, lookahead=2)
+            if len(queue.get_queue(chat_id)) > 1:
+                schedule_prefetch(chat_id, lookahead=1)
     return added_count
 
 

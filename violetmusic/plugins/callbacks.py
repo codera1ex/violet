@@ -187,9 +187,6 @@ async def _controls(_, query: types.CallbackQuery):
             await db.set_autoplay(chat_id, enabled)
             if not enabled:
                 anon.invalidate_autoplay(chat_id)
-            elif len(queue.get_queue(chat_id)) <= 1:
-                if curr_media := queue.get_current(chat_id):
-                    anon.schedule_autoplay_prefetch(chat_id, curr_media)
             state_label = "On" if enabled else "Off"
             await utils.safe_answer_callback(query, f"✨ Autoplay: {state_label}")
             status = f"✨ Autoplay: {state_label}"
@@ -414,9 +411,6 @@ async def _settings_cb(_, query: types.CallbackQuery):
         await db.set_autoplay(chat_id, _autoplay)
         if not _autoplay:
             anon.invalidate_autoplay(chat_id)
-        elif await db.get_call(chat_id) and len(queue.get_queue(chat_id)) <= 1:
-            if curr_media := queue.get_current(chat_id):
-                anon.schedule_autoplay_prefetch(chat_id, curr_media)
     await utils.safe_edit_reply_markup(
         chat_id=chat_id,
         message_id=query.message.id,

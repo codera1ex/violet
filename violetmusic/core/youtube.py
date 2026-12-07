@@ -35,7 +35,7 @@ class YouTube:
         self._cache_max = 512
         self._stream_cache: OrderedDict[str, tuple[str, str, str, str, float]] = OrderedDict()
         self._stream_cache_ttl = 4 * 3600
-        self._stream_cache_max = 500
+        self._stream_cache_max = 250
         self._bg_tasks: set[asyncio.Task] = set()
 
     @staticmethod
