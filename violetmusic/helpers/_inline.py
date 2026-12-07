@@ -2,6 +2,8 @@
 # Violet Music
 
 
+import re
+
 from pyrogram import types
 
 from violetmusic import app, config, lang
@@ -9,6 +11,7 @@ from violetmusic.core.lang import lang_codes
 from violetmusic.helpers._utilities import Utilities
 
 _sans = Utilities.to_sans
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 class Inline:
@@ -26,6 +29,7 @@ class Inline:
         timer: str | None = None,
         remove: bool = False,
         autoplay: bool | None = None,
+        vidid: str | None = None,
     ) -> types.InlineKeyboardMarkup:
         keyboard = []
         if status:
@@ -58,6 +62,15 @@ class Inline:
                     self.ikb(text=_sans("Favorite"), callback_data=f"controls like {chat_id}"),
                 ]
             )
+            if vidid and _YT_ID_RE.match(vidid) and config.DOWNLOAD_BOT_USERNAME:
+                keyboard.append(
+                    [
+                        self.ikb(
+                            text=_sans("Download"),
+                            url=f"https://t.me/{config.DOWNLOAD_BOT_USERNAME}?start=aud_{vidid}",
+                        )
+                    ]
+                )
         return self.ikm(keyboard)
 
     def help_markup(

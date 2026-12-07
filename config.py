@@ -51,6 +51,7 @@ class Config:
 
         self.SUPPORT_CHANNEL = getenv("SUPPORT_CHANNEL", "https://t.me/VioletMusicUpdates")
         self.SUPPORT_CHAT = getenv("SUPPORT_CHAT", "https://t.me/VioletMusicSupport")
+        self.DOWNLOAD_BOT_USERNAME = getenv("DOWNLOAD_BOT_USERNAME", "MediaSaveoBot").lstrip("@")
 
         self.API_URL = getenv("API_URL", None)
         self.VIDEO_API_URL = getenv("VIDEO_API_URL", None)

@@ -111,6 +111,7 @@ async def _controls(_, query: types.CallbackQuery):
                     raw_text,
                     flags=re.DOTALL,
                 )
+                curr_item = queue.get_current(chat_id)
                 return await utils.safe_edit_message(
                     query.message,
                     f"{mtext}\n\n<i>🗳 Vote skip: <b>{current}/{required}</b> ({user})</i>",
@@ -118,6 +119,7 @@ async def _controls(_, query: types.CallbackQuery):
                         chat_id,
                         status=f"Skip Vote: {current}/{required}",
                         autoplay=await db.get_autoplay(chat_id),
+                        vidid=curr_item.id if curr_item else None,
                     ),
                 )
             await utils.safe_answer_callback(
@@ -253,10 +255,12 @@ async def _controls(_, query: types.CallbackQuery):
                     raw_text,
                     flags=re.DOTALL,
                 )
+                curr_item = queue.get_current(chat_id)
                 keyboard = buttons.controls(
                     chat_id,
                     status=status if action != "resume" else None,
                     autoplay=await db.get_autoplay(chat_id),
+                    vidid=curr_item.id if curr_item else None,
                 )
                 await utils.safe_edit_message(
                     query.message,

@@ -354,7 +354,9 @@ class TgCall(PyTgCalls):
                     f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {media.user}'
                 )
                 keyboard = buttons.controls(
-                    chat_id, autoplay=await db.get_autoplay(chat_id)
+                    chat_id,
+                    autoplay=await db.get_autoplay(chat_id),
+                    vidid=media.id,
                 )
                 edited = await utils.safe_edit_message(
                     message, text, reply_markup=keyboard
