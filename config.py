@@ -57,7 +57,8 @@ class Config:
         self.YTDLP_PROXY_URL = _normalize_proxy_url(getenv("YTDLP_PROXY_URL"))
 
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
-        self.AUTO_END: bool = getenv("AUTO_END", "False").lower() == "true"
+        self.AUTO_END: bool = getenv("AUTO_END", "True").lower() == "true"
+        self.VC_IDLE_GRACE: int = max(15, int(getenv("VC_IDLE_GRACE", 60)))
         self.AUTOPLAY_DEFAULT: bool = getenv("AUTOPLAY_DEFAULT", "True").lower() == "true"
         self.AUTOPLAY_MAX_CONSECUTIVE: int = max(1, int(getenv("AUTOPLAY_MAX_CONSECUTIVE", 15)))
     

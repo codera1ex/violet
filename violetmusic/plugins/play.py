@@ -35,6 +35,11 @@ async def play_hndlr(
     video: bool = False,
     url: str = None,
 ) -> None:
+    prewarm_task = (
+        asyncio.create_task(anon.prewarm_call(m.chat.id))
+        if not await db.get_call(m.chat.id)
+        else None
+    )
     sent = await m.reply_text(m.lang["play_searching"])
     file = None
     mention = m.from_user.mention
@@ -136,7 +141,12 @@ async def play_hndlr(
                 return
 
         if not file.file_path:
-            if not await db.get_call(m.chat.id):
+            if prewarm_task is not None:
+                file.file_path, _ = await asyncio.gather(
+                    anon.resolve_playable_path(file),
+                    prewarm_task,
+                )
+            elif not await db.get_call(m.chat.id):
                 file.file_path, _ = await asyncio.gather(
                     anon.resolve_playable_path(file),
                     anon.prewarm_call(m.chat.id),

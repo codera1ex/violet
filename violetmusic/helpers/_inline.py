@@ -36,23 +36,23 @@ class Inline:
 
         if not remove:
             autoplay_label = (
-                "Autoplay · On"
+                "𝐀𝐮𝐭𝐨𝐩𝐥𝐚𝐲 · 𝐎𝐧"
                 if autoplay is True
-                else ("Autoplay · Off" if autoplay is False else "Autoplay")
+                else ("𝐀𝐮𝐭𝐨𝐩𝐥𝐚𝐲 · 𝐎𝐟𝐟" if autoplay is False else "𝐀𝐮𝐭𝐨𝐩𝐥𝐚𝐲")
             )
             keyboard.append(
                 [
                     self.ikb(text="▷", callback_data=f"controls resume {chat_id}"),
-                    self.ikb(text="II", callback_data=f"controls pause {chat_id}"),
+                    self.ikb(text="𝐈𝐈", callback_data=f"controls pause {chat_id}"),
                     self.ikb(text="↻", callback_data=f"controls replay {chat_id}"),
-                    self.ikb(text="‣‣I", callback_data=f"controls skip {chat_id}"),
+                    self.ikb(text="‣‣𝐈", callback_data=f"controls skip {chat_id}"),
                     self.ikb(text="▢", callback_data=f"controls stop {chat_id}"),
                 ]
             )
             keyboard.append(
                 [
                     self.ikb(text=autoplay_label, callback_data=f"controls autoplay {chat_id}"),
-                    self.ikb(text="Favorite", callback_data=f"controls like {chat_id}"),
+                    self.ikb(text="𝐅𝐚𝐯𝐨𝐫𝐢𝐭𝐞", callback_data=f"controls like {chat_id}"),
                 ]
             )
         return self.ikm(keyboard)
@@ -189,23 +189,23 @@ class Inline:
         rows = [
             [
                 self.ikb(
-                    text="➕ Add To Group",
+                    text="➕ 𝐀𝐝𝐝 𝐓𝐨 𝐆𝐫𝐨𝐮𝐩",
                     url=f"https://t.me/{app.username}?startgroup=true",
                 )
             ],
             [
-                self.ikb(text="🎛 Commands", callback_data="ui help main start"),
-                self.ikb(text="🎧 Audio & Queue", callback_data="ui help audio start"),
+                self.ikb(text="🎛 𝐂𝐨𝐦𝐦𝐚𝐧𝐝𝐬", callback_data="ui help main start"),
+                self.ikb(text="👤 𝐎𝐰𝐧𝐞𝐫", url=f"tg://user?id={config.OWNER_ID}"),
             ],
         ]
         bottom_row = []
         if not private:
             bottom_row.append(
-                self.ikb(text="⚙️ Settings", callback_data="ui settings")
+                self.ikb(text="⚙️ 𝐒𝐞𝐭𝐭𝐢𝐧𝐠𝐬", callback_data="ui settings")
             )
         if config.SUPPORT_CHAT:
             bottom_row.append(
-                self.ikb(text="💬 Support", url=config.SUPPORT_CHAT)
+                self.ikb(text="💬 𝐒𝐮𝐩𝐩𝐨𝐫𝐭", url=config.SUPPORT_CHAT)
             )
         if bottom_row:
             rows.append(bottom_row)

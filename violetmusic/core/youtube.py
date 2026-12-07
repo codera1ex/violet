@@ -667,7 +667,7 @@ class YouTube:
             "quiet": True,
             "noplaylist": True,
             "no_warnings": True,
-            "socket_timeout": 4,
+            "socket_timeout": 3.5,
             "retries": 1,
             "nocheckcertificate": True,
             "cookiefile": cookie,
@@ -693,7 +693,7 @@ class YouTube:
             return None
 
         try:
-            stream_url = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=4.5)
+            stream_url = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=4.0)
         except asyncio.TimeoutError:
             logger.warning(
                 "get_stream_url timed out after %.0fms for %s",

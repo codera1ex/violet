@@ -125,7 +125,7 @@ async def update_timer(length=10):
                 pass
 
 
-async def check_empty_vc(chat_id: int, grace_period: int = 120) -> None:
+async def check_empty_vc(chat_id: int, grace_period: int = 60) -> None:
     try:
         client = await db.get_assistant(chat_id)
         ub = await db.get_client(chat_id)
@@ -167,7 +167,8 @@ async def check_empty_vc(chat_id: int, grace_period: int = 120) -> None:
         await utils.safe_send(chat_id, _lang["auto_left"])
 
 
-async def vc_watcher(sleep: int = 15, grace_period: int = 120):
+async def vc_watcher(sleep: int = 10, grace_period: int | None = None):
+    grace = grace_period if grace_period is not None else config.VC_IDLE_GRACE
     while True:
         await asyncio.sleep(sleep)
         active = set(db.active_calls)
@@ -176,7 +177,7 @@ async def vc_watcher(sleep: int = 15, grace_period: int = 120):
                 _idle_since.pop(stale_chat, None)
         for chat_id in list(active):
             try:
-                await check_empty_vc(chat_id, grace_period=grace_period)
+                await check_empty_vc(chat_id, grace_period=grace)
             except asyncio.CancelledError:
                 raise
             except Exception:
