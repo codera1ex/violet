@@ -17,7 +17,12 @@ from pytgcalls.pytgcalls_session import PyTgCallsSession
 
 from violetmusic import (app, config, db, lang, logger,
                    queue, userbot, yt)
-from violetmusic.core.perf import record_metric, spawn_tracked_task
+from violetmusic.core.perf import (
+    record_cache_hit,
+    record_cache_miss,
+    record_metric,
+    spawn_tracked_task,
+)
 from violetmusic.core.youtube import sanitize_error
 from violetmusic.helpers import Media, Track, buttons, utils
 

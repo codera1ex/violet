@@ -1000,6 +1000,7 @@ class YouTube:
 
         t_start = time.perf_counter()
         metrics: dict = {
+            "t_hook_init": None,
             "t_first_dl": None,
             "t_finished": None,
             "dl_bytes": 0,
@@ -1077,9 +1078,9 @@ class YouTube:
                 "nopart": True,
                 "updatetime": False,
                 "source_address": "0.0.0.0",
-                "socket_timeout": 8,
-                "retries": 2,
-                "fragment_retries": 2,
+                "socket_timeout": 7,
+                "retries": 1,
+                "fragment_retries": 1,
                 "concurrent_fragment_downloads": 4,
                 "geo_bypass": True,
                 "no_warnings": True,
@@ -1101,12 +1102,19 @@ class YouTube:
                 ydl_opts = {
                     **base_opts,
                     "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
+                    "extractor_args": {
+                        "youtube": {
+                            "player_skip": ["webpage", "configs"],
+                            "skip": ["dash", "hls"],
+                        }
+                    },
                 }
 
             extracted_meta: dict[str, str] = {"title": title, "artist": artist}
 
             def _download():
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    metrics["t_hook_init"] = time.perf_counter()
                     try:
                         info = ydl.extract_info(url, download=True)
                         if info:
@@ -1171,8 +1179,11 @@ class YouTube:
 
         t_end = time.perf_counter()
         t_first = metrics["t_first_dl"] or metrics["t_finished"] or t_end
+        t_hook_init = metrics["t_hook_init"] or t_start
         t_fin = metrics["t_finished"] or t_end
         extract_ms = (t_first - t_start) * 1000.0
+        pre_dl_ms = max(0.0, (t_hook_init - t_start) * 1000.0)
+        hook_wait_ms = max(0.0, (t_first - t_hook_init) * 1000.0)
         download_ms = max(0.0, (t_fin - t_first) * 1000.0)
         postprocess_ms = max(0.0, (t_end - t_fin) * 1000.0)
         try:
@@ -1188,11 +1199,13 @@ class YouTube:
         ext_label = metrics["ext"] or (Path(final_path).suffix.lstrip(".") if final_path else "unknown")
         acodec_label = metrics["acodec"] or "unknown"
         logger.info(
-            "cold_dl_stats id=%s fmt=%s/%s extract=%.0fms dl=%.0fms post=%.0fms size=%.1fKB speed=%.1fKB/s",
+            "cold_dl_stats id=%s fmt=%s/%s extract=%.0fms (pre_dl=%.0fms hook_wait=%.0fms) dl=%.0fms post=%.0fms size=%.1fKB speed=%.1fKB/s",
             video_id,
             ext_label,
             acodec_label,
             extract_ms,
+            pre_dl_ms,
+            hook_wait_ms,
             download_ms,
             postprocess_ms,
             size_kb,
