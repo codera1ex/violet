@@ -462,7 +462,50 @@ class YouTube:
         except Exception:
             return None
 
-    def _extract_audio_sync(self, source_path: str, video_id: str) -> str | None:
+    @staticmethod
+    def get_eq_profile(title: str = "", artist: str = "") -> tuple[str, list[str]]:
+        mood = YouTube.detect_mood(f"{title} {artist}".strip())
+        profiles: dict[str, list[str]] = {
+            "sad": [
+                "equalizer=f=85:width_type=o:width=1.4:g=1.5",
+                "equalizer=f=2400:width_type=o:width=1.5:g=1.6",
+                "equalizer=f=9000:width_type=s:width=1.5:g=0.8",
+                "acompressor=threshold=-20dB:ratio=1.8:attack=20:release=180:makeup=1.2",
+            ],
+            "romantic": [
+                "equalizer=f=95:width_type=o:width=1.4:g=1.6",
+                "equalizer=f=2600:width_type=o:width=1.6:g=1.4",
+                "equalizer=f=10000:width_type=s:width=1.5:g=1.2",
+                "acompressor=threshold=-18dB:ratio=2.0:attack=15:release=150:makeup=1.4",
+            ],
+            "chill_lofi": [
+                "equalizer=f=105:width_type=o:width=1.5:g=1.8",
+                "equalizer=f=3200:width_type=o:width=1.6:g=-0.8",
+                "equalizer=f=8500:width_type=s:width=1.5:g=0.6",
+                "acompressor=threshold=-19dB:ratio=2.0:attack=20:release=160:makeup=1.2",
+            ],
+            "party_upbeat": [
+                "equalizer=f=75:width_type=o:width=1.2:g=2.2",
+                "equalizer=f=3000:width_type=o:width=1.5:g=1.3",
+                "equalizer=f=10500:width_type=s:width=1.4:g=1.4",
+                "acompressor=threshold=-16dB:ratio=2.6:attack=10:release=110:makeup=1.8",
+            ],
+            "neutral": [
+                "equalizer=f=90:width_type=o:width=1.4:g=1.4",
+                "equalizer=f=2800:width_type=o:width=1.6:g=1.2",
+                "equalizer=f=9500:width_type=s:width=1.5:g=1.0",
+                "acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140:makeup=1.5",
+            ],
+        }
+        return mood, list(profiles[mood])
+
+    def _extract_audio_sync(
+        self,
+        source_path: str,
+        video_id: str,
+        title: str = "",
+        artist: str = "",
+    ) -> str | None:
         from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR
 
         CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
@@ -478,6 +521,8 @@ class YouTube:
             and probe[1] == config.AUDIO_SAMPLE_RATE
             and probe[2] == config.AUDIO_CHANNELS
         )
+
+        mood, mood_filters = self.get_eq_profile(title, artist)
 
         def _build_transcode_cmd(with_filters: bool) -> list[str]:
             base = [
@@ -508,14 +553,7 @@ class YouTube:
             if with_filters:
                 filters = []
                 if config.AUDIO_VIBE_ENHANCE:
-                    filters.extend(
-                        [
-                            "equalizer=f=90:width_type=o:width=1.4:g=1.4",
-                            "equalizer=f=2800:width_type=o:width=1.6:g=1.2",
-                            "equalizer=f=9500:width_type=s:width=1.5:g=1.0",
-                            "acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140:makeup=1.5",
-                        ]
-                    )
+                    filters.extend(mood_filters)
                 if config.AUDIO_PEAK_PROTECT:
                     filters.append("alimiter=limit=0.95:attack=5:release=50")
                 if filters:
@@ -539,6 +577,13 @@ class YouTube:
             has_filters = False
         else:
             has_filters = config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT
+            if config.AUDIO_VIBE_ENHANCE:
+                logger.info(
+                    "Adaptive EQ [%s] for %s (%r)",
+                    mood,
+                    video_id,
+                    title or "unknown",
+                )
             cmd = _build_transcode_cmd(with_filters=has_filters)
 
         extracted_ok = False
@@ -590,11 +635,19 @@ class YouTube:
                     pass
         return None
 
-    async def _extract_audio(self, source_path: str, video_id: str) -> str | None:
+    async def _extract_audio(
+        self,
+        source_path: str,
+        video_id: str,
+        title: str = "",
+        artist: str = "",
+    ) -> str | None:
         task = self._inflight_extractions.get(video_id)
         if task is None or task.done():
             task = asyncio.create_task(
-                asyncio.to_thread(self._extract_audio_sync, source_path, video_id)
+                asyncio.to_thread(
+                    self._extract_audio_sync, source_path, video_id, title, artist
+                )
             )
             self._inflight_extractions[video_id] = task
             task.add_done_callback(
@@ -657,10 +710,14 @@ class YouTube:
         )
         return stream_url
 
-    def schedule_background_cache(self, video_id: str) -> None:
+    def schedule_background_cache(
+        self, video_id: str, title: str = "", artist: str = ""
+    ) -> None:
         async def _bg():
             try:
-                await self.download(video_id, video=False)
+                await self.download(
+                    video_id, video=False, title=title, artist=artist
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
@@ -670,7 +727,13 @@ class YouTube:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
-    async def download(self, video_id: str, video: bool = False) -> str | None:
+    async def download(
+        self,
+        video_id: str,
+        video: bool = False,
+        title: str = "",
+        artist: str = "",
+    ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import get_valid_cached_audio
 
@@ -682,7 +745,9 @@ class YouTube:
         key = (video_id, video)
         task = self._inflight.get(key)
         if task is None or task.done():
-            task = asyncio.create_task(self._download_impl(video_id, video))
+            task = asyncio.create_task(
+                self._download_impl(video_id, video, title=title, artist=artist)
+            )
             self._inflight[key] = task
             task.add_done_callback(
                 lambda done_task, k=key: (
@@ -694,7 +759,13 @@ class YouTube:
 
         return await asyncio.shield(task)
 
-    async def _download_impl(self, video_id: str, video: bool = False) -> str | None:
+    async def _download_impl(
+        self,
+        video_id: str,
+        video: bool = False,
+        title: str = "",
+        artist: str = "",
+    ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import (
                 CACHE_AUDIO_DIR,
@@ -749,11 +820,19 @@ class YouTube:
                     "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
                 }
 
+            extracted_meta: dict[str, str] = {"title": title, "artist": artist}
+
             def _download():
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     try:
                         info = ydl.extract_info(url, download=True)
                         if info:
+                            if not extracted_meta["title"]:
+                                extracted_meta["title"] = info.get("title") or ""
+                            if not extracted_meta["artist"]:
+                                extracted_meta["artist"] = (
+                                    info.get("channel") or info.get("uploader") or ""
+                                )
                             prepared = ydl.prepare_filename(info)
                             if prepared and Path(prepared).exists():
                                 return prepared
@@ -765,11 +844,15 @@ class YouTube:
                 return filename if Path(filename).exists() else self._find_cached_file(video_id, video)
 
             source_path = await asyncio.to_thread(_download)
+            title = extracted_meta["title"]
+            artist = extracted_meta["artist"]
 
         if not source_path or video:
             return source_path
 
-        extracted = await self._extract_audio(source_path, video_id)
+        extracted = await self._extract_audio(
+            source_path, video_id, title=title, artist=artist
+        )
         if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
             await put_cached_audio(
                 f"{video_id}:audio",

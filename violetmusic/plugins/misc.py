@@ -32,7 +32,12 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 2) -> None:
             if not track or track.file_path or not track.id:
                 continue
             try:
-                track.file_path = await yt.download(track.id, video=track.video)
+                track.file_path = await yt.download(
+                    track.id,
+                    video=track.video,
+                    title=track.title or "",
+                    artist=getattr(track, "channel_name", "") or "",
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as ex:

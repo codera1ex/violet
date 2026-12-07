@@ -109,7 +109,11 @@ class TgCall(PyTgCalls):
                     return
                 self._staged_autoplay[chat_id] = candidate
                 if not candidate.video and candidate.id:
-                    yt.schedule_background_cache(candidate.id)
+                    yt.schedule_background_cache(
+                        candidate.id,
+                        title=candidate.title or "",
+                        artist=candidate.channel_name or "",
+                    )
                 logger.info(
                     "Autoplay pre-staged in chat=%s: %r (%s)",
                     chat_id,
@@ -212,10 +216,14 @@ class TgCall(PyTgCalls):
             )
             return cached
 
+        track_title = media.title or ""
+        track_artist = getattr(media, "channel_name", "") or ""
         stream_url = await yt.get_stream_url(media.id, video=media.video)
         if stream_url:
             if not media.video:
-                yt.schedule_background_cache(media.id)
+                yt.schedule_background_cache(
+                    media.id, title=track_title, artist=track_artist
+                )
             logger.info(
                 "resolve_playable_path stream_url (%s) in %.0fms",
                 media.id,
@@ -223,7 +231,9 @@ class TgCall(PyTgCalls):
             )
             return stream_url
 
-        local_path = await yt.download(media.id, video=media.video)
+        local_path = await yt.download(
+            media.id, video=media.video, title=track_title, artist=track_artist
+        )
         logger.info(
             "resolve_playable_path fallback_dl (%s) in %.0fms",
             media.id,
@@ -280,7 +290,12 @@ class TgCall(PyTgCalls):
             except Exception:
                 if not is_remote or not media.id:
                     raise
-                local_path = await yt.download(media.id, video=media.video)
+                local_path = await yt.download(
+                    media.id,
+                    video=media.video,
+                    title=media.title or "",
+                    artist=getattr(media, "channel_name", "") or "",
+                )
                 if not local_path:
                     raise
                 media.file_path = local_path
@@ -506,7 +521,12 @@ class TgCall(PyTgCalls):
         _lang = await lang.get_lang(chat_id)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_next"])
         if not media.file_path:
-            media.file_path = await yt.download(media.id, video=media.video)
+            media.file_path = await yt.download(
+                media.id,
+                video=media.video,
+                title=media.title or "",
+                artist=getattr(media, "channel_name", "") or "",
+            )
             if not media.file_path:
                 try:
                     await msg.edit_text(
