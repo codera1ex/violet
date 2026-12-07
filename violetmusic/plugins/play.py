@@ -94,13 +94,20 @@ async def play_hndlr(
             m.lang["play_duration_limit"].format(config.DURATION_LIMIT // 60)
         )
 
+    file.user = mention
+    resolve_task: asyncio.Task | None = None
+    if file.id and not file.file_path and (force or not await db.get_call(m.chat.id)):
+        resolve_task = spawn_tracked_task(
+            anon.resolve_playable_path(file),
+            name=f"resolve:{m.chat.id}",
+        )
+
     if await db.is_logger():
         spawn_tracked_task(
             utils.play_log(m, sent.link, file.title, file.duration),
             name=f"play_log:{m.chat.id}",
         )
 
-    file.user = mention
     should_play_now = False
     async with utils.get_chat_lock(m.chat.id):
         if force:
@@ -153,18 +160,19 @@ async def play_hndlr(
             should_play_now = True
 
     if should_play_now and not file.file_path:
+        resolve_coro = resolve_task if resolve_task is not None else anon.resolve_playable_path(file)
         if prewarm_task is not None:
             file.file_path, _ = await asyncio.gather(
-                anon.resolve_playable_path(file),
+                resolve_coro,
                 prewarm_task,
             )
         elif m.chat.id not in anon._assistant_vc_connected and not await db.get_call(m.chat.id):
             file.file_path, _ = await asyncio.gather(
-                anon.resolve_playable_path(file),
-                anon.prewarm_call(m.chat.id),
+                resolve_coro,
+                anon.ensure_assistant_ready(m.chat.id),
             )
         else:
-            file.file_path = await anon.resolve_playable_path(file)
+            file.file_path = await resolve_coro
 
     if anon.get_generation(m.chat.id) != expected_gen:
         return

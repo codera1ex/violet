@@ -208,6 +208,8 @@ class TgCall(PyTgCalls):
         except Exception:
             pass
 
+    ensure_assistant_ready = prewarm_call
+
     async def resolve_playable_path(
         self, media: Media | Track, use_prefetch_sem: bool = False
     ) -> str | None:
