@@ -119,6 +119,13 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_user_listens_user_date
                     ON user_listens (user_id, played_date DESC);
+                CREATE TABLE IF NOT EXISTS fsub_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    fsub_enabled INTEGER NOT NULL DEFAULT 1,
+                    fsub_channel TEXT NOT NULL DEFAULT 'heysticky'
+                );
+                INSERT OR IGNORE INTO fsub_settings (id, fsub_enabled, fsub_channel)
+                VALUES (1, 1, 'heysticky');
                 """
             )
             cols = {
@@ -878,6 +885,46 @@ class Database:
             }
 
         return await self._run(_q, user_id)
+
+    # FORCE SUBSCRIBE (DM-ONLY) SETTINGS
+    async def get_fsub_config(self) -> tuple[bool, str]:
+        def _q(conn: sqlite3.Connection) -> tuple[bool, str]:
+            row = conn.execute(
+                "SELECT fsub_enabled, fsub_channel FROM fsub_settings WHERE id = 1"
+            ).fetchone()
+            if not row:
+                return True, "heysticky"
+            return bool(row["fsub_enabled"]), (row["fsub_channel"] or "heysticky")
+
+        return await self._run(_q)
+
+    async def set_fsub_enabled(self, enabled: bool) -> None:
+        def _q(conn: sqlite3.Connection, flag: int):
+            conn.execute(
+                """
+                INSERT INTO fsub_settings (id, fsub_enabled, fsub_channel)
+                VALUES (1, ?, 'heysticky')
+                ON CONFLICT(id) DO UPDATE SET fsub_enabled = excluded.fsub_enabled
+                """,
+                (flag,),
+            )
+            conn.commit()
+
+        await self._run(_q, int(enabled))
+
+    async def set_fsub_channel(self, channel: str) -> None:
+        def _q(conn: sqlite3.Connection, ch: str):
+            conn.execute(
+                """
+                INSERT INTO fsub_settings (id, fsub_enabled, fsub_channel)
+                VALUES (1, 1, ?)
+                ON CONFLICT(id) DO UPDATE SET fsub_channel = excluded.fsub_channel, fsub_enabled = 1
+                """,
+                (ch,),
+            )
+            conn.commit()
+
+        await self._run(_q, channel)
 
     async def load_cache(self) -> None:
         await self.get_chats()
