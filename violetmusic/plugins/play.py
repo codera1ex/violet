@@ -2,6 +2,7 @@
 # Violet Music
 
 
+import asyncio
 from pathlib import Path
 
 from pyrogram import filters, types
@@ -120,12 +121,14 @@ async def play_hndlr(
                 return
 
         if not file.file_path:
-            fname = f"downloads/{file.id}.{'mp4' if video else 'webm'}"
-            if Path(fname).exists():
-                file.file_path = fname
+            await utils.safe_edit_message(sent, m.lang["play_downloading"])
+            if not await db.get_call(m.chat.id):
+                file.file_path, _ = await asyncio.gather(
+                    anon.resolve_playable_path(file),
+                    anon.prewarm_call(m.chat.id),
+                )
             else:
-                await utils.safe_edit_message(sent, m.lang["play_downloading"])
-                file.file_path = await yt.download(file.id, video=video)
+                file.file_path = await anon.resolve_playable_path(file)
 
         await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
         if not tracks:

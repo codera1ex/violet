@@ -33,6 +33,19 @@ class YouTube:
         self._search_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._cache_ttl = 3600
         self._cache_max = 512
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    @staticmethod
+    def normalize_title(title: str) -> str:
+        text = (title or "").lower()
+        text = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", text)
+        text = re.sub(
+            r"\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|full\s*(song|video)|audio|hd|4k|mv)\b",
+            " ",
+            text,
+        )
+        text = re.sub(r"[^a-z0-9\u0900-\u097f]+", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
         self.regex = re.compile(
             r"(https?://)?(www\.|m\.|music\.)?"
             r"(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)"
@@ -126,26 +139,89 @@ class YouTube:
 
     async def search_related(
         self,
-        title: str,
+        video_id: str = "",
+        title: str = "",
         channel_name: str | None = None,
         exclude_ids: set[str] | None = None,
+        exclude_titles: set[str] | None = None,
         m_id: int = 0,
         video: bool = False,
     ) -> Track | None:
-        excluded = exclude_ids or set()
+        excluded_ids = set(exclude_ids or ())
+        if video_id:
+            excluded_ids.add(video_id)
+        excluded_titles = set(exclude_titles or ())
+        if title:
+            norm_curr = self.normalize_title(title)
+            if norm_curr:
+                excluded_titles.add(norm_curr)
+
+        if video_id:
+            rd_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+            cookie = self.get_cookies()
+            rd_opts: dict = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "playlistend": 15,
+                "socket_timeout": 10,
+                "nocheckcertificate": True,
+                "cookiefile": cookie,
+            }
+            if config.YTDLP_PROXY_URL:
+                rd_opts["proxy"] = config.YTDLP_PROXY_URL
+
+            def _fetch_rd():
+                with yt_dlp.YoutubeDL(rd_opts) as ydl:
+                    try:
+                        return ydl.extract_info(rd_url, download=False)
+                    except Exception:
+                        return None
+
+            rd_info = await asyncio.to_thread(_fetch_rd)
+            for entry in (rd_info or {}).get("entries") or []:
+                if not entry:
+                    continue
+                eid = entry.get("id")
+                etitle = entry.get("title") or ""
+                edur = entry.get("duration")
+                if not eid or eid in excluded_ids or entry.get("is_live"):
+                    continue
+                if not isinstance(edur, (int, float)) or edur <= 0 or edur > config.DURATION_LIMIT:
+                    continue
+                norm = self.normalize_title(etitle)
+                if not norm or norm in excluded_titles:
+                    continue
+                dur_sec = int(edur)
+                mins, secs = divmod(dur_sec, 60)
+                hrs, mins = divmod(mins, 60)
+                dur_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+                thumbs = entry.get("thumbnails") or [{}]
+                thumb_url = (thumbs[-1].get("url") or f"https://i.ytimg.com/vi/{eid}/hqdefault.jpg").split("?")[0]
+                return Track(
+                    id=eid,
+                    channel_name=entry.get("channel") or entry.get("uploader") or "",
+                    duration=dur_str,
+                    duration_sec=dur_sec,
+                    message_id=m_id,
+                    title=etitle[:25],
+                    thumbnail=thumb_url,
+                    url=f"https://www.youtube.com/watch?v={eid}",
+                    view_count="",
+                    video=video,
+                )
+
         queries = []
-        clean_title = (title or "").strip()
+        clean_title = self.normalize_title(title) or (title or "").strip()
         clean_channel = (channel_name or "").strip()
-        if clean_title and clean_channel:
-            queries.append(f"{clean_title} {clean_channel}")
-        if clean_title:
-            queries.append(f"{clean_title} similar song")
         if clean_channel:
-            queries.append(f"{clean_channel} top songs")
+            queries.append(f"{clean_channel} mix")
+        if clean_title:
+            queries.append(f"{clean_title} mix")
 
         for query in queries:
             try:
-                _search = VideosSearch(query, limit=8, with_live=False)
+                _search = VideosSearch(query, limit=10, with_live=False)
                 results = await _search.next()
             except Exception:
                 continue
@@ -153,7 +229,11 @@ class YouTube:
             for data in (results or {}).get("result", []):
                 vid_id = data.get("id")
                 dur_str = data.get("duration")
-                if not vid_id or vid_id in excluded or not dur_str:
+                raw_title = data.get("title") or ""
+                if not vid_id or vid_id in excluded_ids or not dur_str:
+                    continue
+                norm = self.normalize_title(raw_title)
+                if not norm or norm in excluded_titles:
                     continue
                 try:
                     dur_sec = utils.to_seconds(dur_str)
@@ -169,7 +249,7 @@ class YouTube:
                     duration=dur_str,
                     duration_sec=dur_sec,
                     message_id=m_id,
-                    title=(data.get("title") or "Unknown")[:25],
+                    title=raw_title[:25],
                     thumbnail=thumb_url,
                     url=data.get("link"),
                     view_count=data.get("viewCount", {}).get("short"),
@@ -241,27 +321,15 @@ class YouTube:
         probe = self._probe_audio_sync(source_path)
         can_stream_copy = (
             not config.AUDIO_PEAK_PROTECT
+            and not config.AUDIO_VIBE_ENHANCE
             and probe is not None
             and probe[0] == "opus"
             and probe[1] == config.AUDIO_SAMPLE_RATE
             and probe[2] == config.AUDIO_CHANNELS
         )
 
-        if can_stream_copy:
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                source_path,
-                "-vn",
-                "-c:a",
-                "copy",
-                str(tmp_path),
-            ]
-        else:
-            cmd = [
+        def _build_transcode_cmd(with_filters: bool) -> list[str]:
+            base = [
                 "ffmpeg",
                 "-y",
                 "-loglevel",
@@ -282,17 +350,66 @@ class YouTube:
                 "-vbr",
                 "on",
                 "-compression_level",
-                "5",
+                "6",
                 "-application",
                 "audio",
             ]
-            if config.AUDIO_PEAK_PROTECT:
-                cmd.extend(["-af", "alimiter=limit=0.95:attack=5:release=50"])
-            cmd.append(str(tmp_path))
+            if with_filters:
+                filters = []
+                if config.AUDIO_VIBE_ENHANCE:
+                    filters.extend(
+                        [
+                            "equalizer=f=95:width_type=o:width=1.2:g=1.8",
+                            "equalizer=f=9500:width_type=s:width=1.5:g=1.5",
+                        ]
+                    )
+                if config.AUDIO_PEAK_PROTECT:
+                    filters.append("alimiter=limit=0.95:attack=5:release=50")
+                if filters:
+                    base.extend(["-af", ",".join(filters)])
+            base.append(str(tmp_path))
+            return base
+
+        if can_stream_copy:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                source_path,
+                "-vn",
+                "-c:a",
+                "copy",
+                str(tmp_path),
+            ]
+            has_filters = False
+        else:
+            has_filters = config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT
+            cmd = _build_transcode_cmd(with_filters=has_filters)
 
         extracted_ok = False
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if (proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0) and has_filters:
+                if proc.stderr:
+                    logger.debug(
+                        "FFmpeg filter chain failed for %s, retrying plain Opus: %s",
+                        video_id,
+                        proc.stderr.strip(),
+                    )
+                if tmp_path.exists():
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                proc = subprocess.run(
+                    _build_transcode_cmd(with_filters=False),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
             if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
                 os.replace(tmp_path, out_path)
                 extracted_ok = True
@@ -335,6 +452,52 @@ class YouTube:
                 )
             )
         return await asyncio.shield(task)
+
+    async def get_stream_url(self, video_id: str, video: bool = False) -> str | None:
+        url = self.base + video_id
+        cookie = self.get_cookies()
+        opts: dict = {
+            "quiet": True,
+            "noplaylist": True,
+            "no_warnings": True,
+            "socket_timeout": 10,
+            "nocheckcertificate": True,
+            "cookiefile": cookie,
+            "format": (
+                "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]"
+                if video
+                else "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best"
+            ),
+        }
+        if config.YTDLP_PROXY_URL:
+            opts["proxy"] = config.YTDLP_PROXY_URL
+
+        def _extract():
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                try:
+                    info = ydl.extract_info(url, download=False)
+                    if info:
+                        stream_url = info.get("url")
+                        if stream_url and stream_url.startswith(("http://", "https://")):
+                            return stream_url
+                except Exception:
+                    return None
+            return None
+
+        return await asyncio.to_thread(_extract)
+
+    def schedule_background_cache(self, video_id: str) -> None:
+        async def _bg():
+            try:
+                await self.download(video_id, video=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Background cache failed for %s: %s", video_id, ex)
+
+        task = asyncio.create_task(_bg())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def download(self, video_id: str, video: bool = False) -> str | None:
         if not video:
