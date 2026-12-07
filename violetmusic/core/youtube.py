@@ -1078,7 +1078,8 @@ class YouTube:
                 "nopart": True,
                 "updatetime": False,
                 "source_address": "0.0.0.0",
-                "socket_timeout": 7,
+                "socket_timeout": 6,
+                "extractor_retries": 1,
                 "retries": 1,
                 "fragment_retries": 1,
                 "concurrent_fragment_downloads": 4,
@@ -1104,6 +1105,7 @@ class YouTube:
                     "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
                     "extractor_args": {
                         "youtube": {
+                            "player_client": ["android_vr", "web_safari", "default"],
                             "skip": ["dash", "hls"],
                         }
                     },
