@@ -1104,7 +1104,6 @@ class YouTube:
                     "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
                     "extractor_args": {
                         "youtube": {
-                            "player_skip": ["webpage", "configs"],
                             "skip": ["dash", "hls"],
                         }
                     },
