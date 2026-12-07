@@ -22,6 +22,7 @@ class Inline:
         status: str | None = None,
         timer: str | None = None,
         remove: bool = False,
+        autoplay: bool | None = None,
     ) -> types.InlineKeyboardMarkup:
         keyboard = []
         if status:
@@ -34,19 +35,24 @@ class Inline:
             )
 
         if not remove:
+            autoplay_label = (
+                "Autoplay · On"
+                if autoplay is True
+                else ("Autoplay · Off" if autoplay is False else "Autoplay")
+            )
             keyboard.append(
                 [
                     self.ikb(text="▷", callback_data=f"controls resume {chat_id}"),
                     self.ikb(text="II", callback_data=f"controls pause {chat_id}"),
+                    self.ikb(text="↻", callback_data=f"controls replay {chat_id}"),
                     self.ikb(text="‣‣I", callback_data=f"controls skip {chat_id}"),
                     self.ikb(text="▢", callback_data=f"controls stop {chat_id}"),
                 ]
             )
             keyboard.append(
                 [
-                    self.ikb(text="❤️ Favorite", callback_data=f"controls like {chat_id}"),
-                    self.ikb(text="🔁 Replay", callback_data=f"controls replay {chat_id}"),
-                    self.ikb(text="✨ Autoplay", callback_data=f"controls autoplay {chat_id}"),
+                    self.ikb(text=autoplay_label, callback_data=f"controls autoplay {chat_id}"),
+                    self.ikb(text="Favorite", callback_data=f"controls like {chat_id}"),
                 ]
             )
         return self.ikm(keyboard)

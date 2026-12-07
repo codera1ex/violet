@@ -335,11 +335,11 @@ class TgCall(PyTgCalls):
                     f"{media.title or ''} {getattr(media, 'channel_name', '') or ''}"
                 )
                 _mood_labels = {
-                    "sad": "🌧 Sad",
-                    "romantic": "💘 Romantic",
-                    "chill_lofi": "🌙 Chill / Lo-Fi",
-                    "party_upbeat": "⚡ Party / Upbeat",
-                    "neutral": "🎧 Balanced",
+                    "sad": "Sad",
+                    "romantic": "Romantic",
+                    "chill_lofi": "Chill",
+                    "party_upbeat": "Upbeat",
+                    "neutral": "Balanced",
                 }
                 _title_html = (
                     f"<a href='{media.url}'>{media.title}</a>"
@@ -347,15 +347,15 @@ class TgCall(PyTgCalls):
                     else f"<b>{media.title}</b>"
                 )
                 text = (
-                    '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>Now Playing</b>\n\n'
-                    "<blockquote>"
-                    f"🎶 <b>Track:</b> {_title_html}\n"
-                    f"⏱ <b>Duration:</b> <code>{media.duration}</code>\n"
-                    f"🎭 <b>Vibe:</b> {_mood_labels.get(_mood, '🎧 Balanced')}\n"
-                    f"👤 <b>Requested by:</b> {media.user}"
-                    "</blockquote>"
+                    '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b><u>Now Playing</u></b>\n\n'
+                    f'<tg-emoji emoji-id="5352809547619773282">▶</tg-emoji> <b>Title:</b> {_title_html}\n'
+                    f'<tg-emoji emoji-id="5422649048436675690">⏱</tg-emoji> <b>Duration:</b> {media.duration} min\n'
+                    f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Vibe:</b> {_mood_labels.get(_mood, "Balanced")}\n'
+                    f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {media.user}'
                 )
-                keyboard = buttons.controls(chat_id)
+                keyboard = buttons.controls(
+                    chat_id, autoplay=await db.get_autoplay(chat_id)
+                )
                 edited = await utils.safe_edit_message(
                     message, text, reply_markup=keyboard
                 )

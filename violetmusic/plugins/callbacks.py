@@ -106,16 +106,18 @@ async def _controls(_, query: types.CallbackQuery):
                     else (query.message.text.html if query.message.text else "")
                 )
                 mtext = re.sub(
-                    r"\n\n<blockquote>.*?</blockquote>",
+                    r"\n\n(?:<blockquote>.*?</blockquote>|<i>.*?</i>)$",
                     "",
                     raw_text,
                     flags=re.DOTALL,
                 )
                 return await utils.safe_edit_message(
                     query.message,
-                    f"{mtext}\n\n<blockquote>🗳 Vote skip: <b>{current}/{required}</b> ({user})</blockquote>",
+                    f"{mtext}\n\n<i>🗳 Vote skip: <b>{current}/{required}</b> ({user})</i>",
                     reply_markup=buttons.controls(
-                        chat_id, status=f"🗳 Skip Vote: {current}/{required}"
+                        chat_id,
+                        status=f"Skip Vote: {current}/{required}",
+                        autoplay=await db.get_autoplay(chat_id),
                     ),
                 )
             await utils.safe_answer_callback(
@@ -246,17 +248,19 @@ async def _controls(_, query: types.CallbackQuery):
                     else (query.message.text.html if query.message.text else "")
                 )
                 mtext = re.sub(
-                    r"\n\n<blockquote>.*?</blockquote>",
+                    r"\n\n(?:<blockquote>.*?</blockquote>|<i>.*?</i>)$",
                     "",
                     raw_text,
                     flags=re.DOTALL,
                 )
                 keyboard = buttons.controls(
-                    chat_id, status=status if action != "resume" else None
+                    chat_id,
+                    status=status if action != "resume" else None,
+                    autoplay=await db.get_autoplay(chat_id),
                 )
                 await utils.safe_edit_message(
                     query.message,
-                    f"{mtext}\n\n<blockquote>{reply}</blockquote>",
+                    f"{mtext}\n\n<i>{reply}</i>",
                     reply_markup=keyboard,
                 )
         except Exception:
