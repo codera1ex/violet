@@ -57,14 +57,30 @@ def _file_valid_sync(file_path: str) -> tuple[bool, int]:
     return False, 0
 
 
+def find_cached_audio_on_disk(video_id: str, min_bytes: int = 10240) -> str | None:
+    if not video_id:
+        return None
+    for ext in ("opus", "webm", "m4a"):
+        candidate = CACHE_AUDIO_DIR / f"{video_id}.{ext}"
+        try:
+            if candidate.is_file() and candidate.stat().st_size > min_bytes:
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 async def get_valid_cached_audio(cache_key: str) -> str | None:
     try:
         row = await db.get_media_cache(cache_key)
     except Exception as ex:
         logger.debug("media_cache lookup failed for %s: %s", cache_key, ex)
-        return None
+        row = None
 
     if not row:
+        if cache_key.endswith(":audio"):
+            video_id = cache_key.split(":", 1)[0]
+            return find_cached_audio_on_disk(video_id)
         return None
 
     now = time.time()

@@ -45,6 +45,7 @@ class YouTube:
         self.warned = False
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
         self._inflight_downloads = self._inflight
+        self._progressive_states: dict[tuple[str, bool], tuple[asyncio.Event, dict]] = {}
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._search_cache = self._metadata_cache
@@ -816,6 +817,113 @@ class YouTube:
 
         spawn_tracked_task(_bg(), name=f"bg_cache:{video_id}")
 
+    @staticmethod
+    def _is_progressive_container_ready(file_path: str, ext: str) -> bool:
+        norm_ext = (ext or "").lower().lstrip(".")
+        if norm_ext not in ("webm", "opus", "ogg"):
+            return False
+        try:
+            if not os.path.isfile(file_path) or os.path.getsize(file_path) < 262144:
+                return False
+            with open(file_path, "rb") as fp:
+                header = fp.read(4)
+            if norm_ext == "webm":
+                if header != b"\x1a\x45\xdf\xa3":
+                    return False
+            elif header != b"OggS":
+                return False
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", file_path, "-t", "1", "-f", "null", "-"],
+                capture_output=True,
+                timeout=0.3,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    async def prepare_progressive_or_full(
+        self,
+        video_id: str,
+        video: bool = False,
+        title: str = "",
+        artist: str = "",
+        use_prefetch_sem: bool = False,
+    ) -> tuple[str | None, bool]:
+        if not video:
+            from violetmusic.helpers._media_cache import (
+                find_cached_audio_on_disk,
+                get_valid_cached_audio,
+            )
+
+            if disk_cached := find_cached_audio_on_disk(video_id):
+                return disk_cached, False
+            if cached_audio := await get_valid_cached_audio(f"{video_id}:audio"):
+                return cached_audio, False
+        elif cached := self._find_cached_file(video_id, video):
+            return cached, False
+
+        if video or use_prefetch_sem:
+            full_path = await self.download(
+                video_id,
+                video=video,
+                title=title,
+                artist=artist,
+                use_prefetch_sem=use_prefetch_sem,
+            )
+            return full_path, False
+
+        key = (video_id, False)
+        task = self._inflight_downloads.get(key)
+        state = self._progressive_states.get(key)
+        if task is None or task.done():
+            ready_event = asyncio.Event()
+            ready_info: dict = {}
+            state = (ready_event, ready_info)
+            self._progressive_states[key] = state
+            task = asyncio.create_task(
+                self._download_impl(
+                    video_id,
+                    False,
+                    title=title,
+                    artist=artist,
+                    use_prefetch_sem=False,
+                    ready_event=ready_event,
+                    ready_info=ready_info,
+                )
+            )
+            self._inflight_downloads[key] = task
+
+            def _cleanup(done_task: asyncio.Task, k=key) -> None:
+                if self._inflight_downloads.get(k) is done_task:
+                    self._inflight_downloads.pop(k, None)
+                    self._progressive_states.pop(k, None)
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.debug("Background download task error for %s: %s", k[0], sanitize_error(exc))
+
+            task.add_done_callback(_cleanup)
+        elif state is None:
+            full_path = await asyncio.shield(task)
+            return full_path, False
+
+        ready_event, ready_info = state
+        wait_ready = asyncio.create_task(ready_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {wait_ready, task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if ready_event.is_set() and ready_info.get("path") and not task.done():
+                return ready_info["path"], True
+        finally:
+            if not wait_ready.done():
+                wait_ready.cancel()
+
+        full_path = await asyncio.shield(task)
+        return full_path, False
+
     async def download(
         self,
         video_id: str,
@@ -825,11 +933,13 @@ class YouTube:
         use_prefetch_sem: bool = False,
     ) -> str | None:
         if not video:
-            from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR, get_valid_cached_audio
+            from violetmusic.helpers._media_cache import (
+                find_cached_audio_on_disk,
+                get_valid_cached_audio,
+            )
 
-            opus_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
-            if opus_path.is_file() and opus_path.stat().st_size > 10240:
-                return str(opus_path)
+            if disk_cached := find_cached_audio_on_disk(video_id):
+                return disk_cached
             if cached_audio := await get_valid_cached_audio(f"{video_id}:audio"):
                 return cached_audio
         elif cached := self._find_cached_file(video_id, video):
@@ -865,14 +975,19 @@ class YouTube:
         title: str = "",
         artist: str = "",
         use_prefetch_sem: bool = False,
+        ready_event: asyncio.Event | None = None,
+        ready_info: dict | None = None,
     ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import (
                 CACHE_AUDIO_DIR,
+                find_cached_audio_on_disk,
                 get_valid_cached_audio,
                 put_cached_audio,
             )
 
+            if disk_cached := find_cached_audio_on_disk(video_id):
+                return disk_cached
             if cached_audio := await get_valid_cached_audio(f"{video_id}:audio"):
                 return cached_audio
 
@@ -883,14 +998,80 @@ class YouTube:
         if not source_path:
             source_path = self._find_cached_file(video_id, video)
 
+        t_start = time.perf_counter()
+        metrics: dict = {
+            "t_first_dl": None,
+            "t_finished": None,
+            "dl_bytes": 0,
+            "ext": "",
+            "acodec": "",
+            "last_probe_ts": 0.0,
+        }
+
         if not source_path:
             url = self.base + video_id
             ext = "mp4" if video else "webm"
-            filename = f"downloads/{video_id}.{ext}"
+            if not video:
+                CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                outtmpl = str(CACHE_AUDIO_DIR / "%(id)s.%(ext)s")
+                filename = str(CACHE_AUDIO_DIR / f"{video_id}.{ext}")
+            else:
+                outtmpl = "downloads/%(id)s.%(ext)s"
+                filename = f"downloads/{video_id}.{ext}"
+
+            loop = asyncio.get_running_loop()
+
+            def _progress_hook(d: dict) -> None:
+                status = d.get("status")
+                info_dict = d.get("info_dict") or {}
+                if info_dict.get("ext"):
+                    metrics["ext"] = info_dict["ext"]
+                if info_dict.get("acodec"):
+                    metrics["acodec"] = info_dict["acodec"]
+
+                now = time.perf_counter()
+                if status == "downloading":
+                    if metrics["t_first_dl"] is None:
+                        metrics["t_first_dl"] = now
+                    dl_bytes = int(d.get("downloaded_bytes") or 0)
+                    metrics["dl_bytes"] = max(metrics["dl_bytes"], dl_bytes)
+
+                    if (
+                        ready_event is not None
+                        and ready_info is not None
+                        and not ready_event.is_set()
+                        and not video
+                    ):
+                        target_file = d.get("filename") or ""
+                        elapsed_dl = now - metrics["t_first_dl"]
+                        rate_bps = dl_bytes / max(elapsed_dl, 0.05)
+                        cur_ext = (
+                            metrics["ext"] or Path(target_file).suffix.lstrip(".")
+                        ).lower()
+                        if (
+                            target_file
+                            and cur_ext in ("webm", "opus", "ogg")
+                            and dl_bytes >= 262144
+                            and elapsed_dl >= 0.25
+                            and rate_bps >= 24 * 1024
+                            and (now - metrics["last_probe_ts"]) >= 0.4
+                        ):
+                            metrics["last_probe_ts"] = now
+                            if self._is_progressive_container_ready(target_file, cur_ext):
+                                ready_info["path"] = target_file
+                                ready_info["progressive"] = True
+                                loop.call_soon_threadsafe(ready_event.set)
+                elif status == "finished":
+                    if metrics["t_finished"] is None:
+                        metrics["t_finished"] = now
+                    metrics["dl_bytes"] = max(
+                        metrics["dl_bytes"],
+                        int(d.get("downloaded_bytes") or d.get("total_bytes") or 0),
+                    )
 
             cookie = self.get_cookies()
             base_opts = {
-                "outtmpl": "downloads/%(id)s.%(ext)s",
+                "outtmpl": outtmpl,
                 "quiet": True,
                 "noplaylist": True,
                 "nopart": True,
@@ -905,6 +1086,7 @@ class YouTube:
                 "overwrites": False,
                 "nocheckcertificate": True,
                 "cookiefile": cookie,
+                "progress_hooks": [_progress_hook],
             }
             if config.YTDLP_PROXY_URL:
                 base_opts["proxy"] = config.YTDLP_PROXY_URL
@@ -918,7 +1100,7 @@ class YouTube:
             else:
                 ydl_opts = {
                     **base_opts,
-                    "format": "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+                    "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio",
                 }
 
             extracted_meta: dict[str, str] = {"title": title, "artist": artist}
@@ -934,15 +1116,23 @@ class YouTube:
                                 extracted_meta["artist"] = (
                                     info.get("channel") or info.get("uploader") or ""
                                 )
+                            if info.get("ext") and not metrics["ext"]:
+                                metrics["ext"] = info["ext"]
+                            if info.get("acodec") and not metrics["acodec"]:
+                                metrics["acodec"] = info["acodec"]
                             prepared = ydl.prepare_filename(info)
                             if prepared and Path(prepared).exists():
                                 return prepared
                     except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError):
                         return None
                     except Exception as ex:
-                        logger.warning("Download failed: %s", ex)
+                        logger.warning("Download failed: %s", sanitize_error(ex))
                         return None
-                return filename if Path(filename).exists() else self._find_cached_file(video_id, video)
+                if Path(filename).exists():
+                    return filename
+                if not video:
+                    return find_cached_audio_on_disk(video_id, min_bytes=1)
+                return self._find_cached_file(video_id, video)
 
             sem = PREFETCH_RESOLVE_SEM if use_prefetch_sem else INTERACTIVE_RESOLVE_SEM
             async with sem:
@@ -953,18 +1143,59 @@ class YouTube:
         if not source_path or video:
             return source_path
 
-        extracted = await self._extract_audio(
-            source_path, video_id, title=title, artist=artist
-        )
-        if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
+        in_cache_dir = False
+        try:
+            in_cache_dir = Path(source_path).resolve().parent == CACHE_AUDIO_DIR.resolve()
+        except OSError:
+            pass
+
+        final_path: str | None = None
+        if in_cache_dir and os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
+            final_path = source_path
+        else:
+            extracted = await self._extract_audio(
+                source_path, video_id, title=title, artist=artist
+            )
+            if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
+                final_path = extracted
+            elif os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
+                final_path = source_path
+
+        if final_path:
             await put_cached_audio(
                 f"{video_id}:audio",
                 video_id,
-                extracted,
+                final_path,
                 ttl_days=config.CACHE_TTL_DAYS,
             )
-            return extracted
 
-        if os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
-            return source_path
-        return None
+        t_end = time.perf_counter()
+        t_first = metrics["t_first_dl"] or metrics["t_finished"] or t_end
+        t_fin = metrics["t_finished"] or t_end
+        extract_ms = (t_first - t_start) * 1000.0
+        download_ms = max(0.0, (t_fin - t_first) * 1000.0)
+        postprocess_ms = max(0.0, (t_end - t_fin) * 1000.0)
+        try:
+            final_bytes = (
+                os.path.getsize(final_path)
+                if final_path and os.path.isfile(final_path)
+                else metrics["dl_bytes"]
+            )
+        except OSError:
+            final_bytes = metrics["dl_bytes"]
+        size_kb = final_bytes / 1024.0
+        avg_kbps = (size_kb / max(download_ms / 1000.0, 0.001)) if download_ms > 0 else 0.0
+        ext_label = metrics["ext"] or (Path(final_path).suffix.lstrip(".") if final_path else "unknown")
+        acodec_label = metrics["acodec"] or "unknown"
+        logger.info(
+            "cold_dl_stats id=%s fmt=%s/%s extract=%.0fms dl=%.0fms post=%.0fms size=%.1fKB speed=%.1fKB/s",
+            video_id,
+            ext_label,
+            acodec_label,
+            extract_ms,
+            download_ms,
+            postprocess_ms,
+            size_kb,
+            avg_kbps,
+        )
+        return final_path

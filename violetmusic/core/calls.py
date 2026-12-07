@@ -213,10 +213,12 @@ class TgCall(PyTgCalls):
             return None
 
         if not media.video:
-            from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR, get_valid_cached_audio
+            from violetmusic.helpers._media_cache import (
+                find_cached_audio_on_disk,
+                get_valid_cached_audio,
+            )
 
-            opus_path = CACHE_AUDIO_DIR / f"{media.id}.opus"
-            if opus_path.is_file() and opus_path.stat().st_size > 10240:
+            if cached := find_cached_audio_on_disk(media.id):
                 elapsed = (time.perf_counter() - t0) * 1000
                 record_cache_hit()
                 record_metric("resolve_ms", elapsed)
@@ -225,7 +227,7 @@ class TgCall(PyTgCalls):
                     media.id,
                     elapsed,
                 )
-                return str(opus_path)
+                return cached
 
             if cached := await get_valid_cached_audio(f"{media.id}:audio"):
                 elapsed = (time.perf_counter() - t0) * 1000
@@ -251,18 +253,20 @@ class TgCall(PyTgCalls):
         record_cache_miss()
         track_title = media.title or ""
         track_artist = getattr(media, "channel_name", "") or ""
-        local_path = await yt.download(
+        local_path, is_progressive = await yt.prepare_progressive_or_full(
             media.id,
             video=media.video,
             title=track_title,
             artist=track_artist,
             use_prefetch_sem=use_prefetch_sem,
         )
+        setattr(media, "_is_progressive", is_progressive)
         elapsed = (time.perf_counter() - t0) * 1000
         if local_path:
             record_metric("resolve_ms", elapsed)
         logger.info(
-            "resolve_playable_path disk_dl (%s) in %.0fms",
+            "resolve_playable_path %s (%s) in %.0fms",
+            "progressive_dl" if is_progressive else "disk_dl",
             media.id,
             elapsed,
         )
@@ -298,6 +302,8 @@ class TgCall(PyTgCalls):
                 ff_parts.append(
                     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -probesize 131072 -analyzeduration 500000"
                 )
+            else:
+                ff_parts.append("-probesize 131072 -analyzeduration 500000")
             return types.MediaStream(
                 media_path=path,
                 audio_parameters=types.AudioQuality.HIGH,
@@ -312,7 +318,11 @@ class TgCall(PyTgCalls):
             )
 
         try:
-            source_label = "url" if is_remote else "disk"
+            source_label = (
+                "url"
+                if is_remote
+                else ("progressive_disk" if getattr(media, "_is_progressive", False) else "disk")
+            )
             stream = _build_stream(media.file_path, is_remote)
             prep_ms = (time.perf_counter() - t0) * 1000
             tgcalls_play_ms = 0.0
