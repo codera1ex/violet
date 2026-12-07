@@ -1,0 +1,47 @@
+{
+  "skills": {
+    "api-security-best-practices": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "37a80c0cbf22d07762159adbe81ee7e6cf34f82ce7583e2169cf2093d47de19c",
+      "skillPath": "skills/api-security-best-practices/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "backend-architect": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "4054ae4bc5634a219ba8e6fceeb6684fdc5fdd779009941daa8c6b30bbc86c5d",
+      "skillPath": "skills/backend-architect/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "code-review": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "7ed7b9799ad44ed0db639698c9148c6bee70c713a04bcc274c9da44d492f23ac",
+      "skillPath": "skills/code-review/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "docker-expert": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "9349fd5c99f7174d33bcf70c08441342fdb07e41c8892c0ac2a4a55303f44304",
+      "skillPath": "skills/docker-expert/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "python-patterns": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "fc14a7d5e054b968341dac5424577143895d6167a9b8a8e19d18fd66efd595f6",
+      "skillPath": "skills/python-patterns/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "telegram-bot-builder": {
+      "commit": "548044633bf7c1b2b426447cb79cb27139df3cd7",
+      "computedHash": "ad8fbaf5b5640846fe02e7adf3b60e816589a7a454962e4ef0230af49316bd32",
+      "skillPath": "skills/telegram-bot-builder/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
