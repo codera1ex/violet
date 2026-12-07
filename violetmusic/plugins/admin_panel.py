@@ -11,6 +11,7 @@ from pathlib import Path
 from pyrogram import errors, filters, types
 
 from violetmusic import anon, app, boot, config, db, lang
+from violetmusic.core.perf import get_perf_summary
 from violetmusic.helpers import utils
 from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR, purge_expired_media_cache
 
@@ -240,6 +241,24 @@ async def _admin_cmd(_, m: types.Message):
     if not m.from_user or not _is_sudo(m.from_user.id):
         return await m.reply_text("❌ This command is restricted to sudo users.")
     await m.reply_text(_home_text(), reply_markup=_home_keyboard())
+
+
+@app.on_message(filters.command(["perf"]) & app.sudoers)
+async def _perf_cmd(_, m: types.Message):
+    s = get_perf_summary()
+    lp = s["loop"]
+    text = (
+        "⚡ <b>𝖵𝗂𝗈𝗅𝖾𝗍 𝖬𝗎𝗌𝗂𝖼 — 𝖯𝖾𝗋𝖿𝗈𝗋𝗆𝖺𝗇𝖼𝖾 𝖳𝖾𝗅𝖾𝗆𝖾𝗍𝗋𝗒</b>\n\n"
+        f"🔍 <b>𝖲𝖾𝖺𝗋𝖼𝗁:</b> <code>p50={s['search_ms']['p50']}ms · p95={s['search_ms']['p95']}ms</code>\n"
+        f"🌐 <b>𝖱𝖾𝗌𝗈𝗅𝗏𝖾:</b> <code>p50={s['resolve_ms']['p50']}ms · p95={s['resolve_ms']['p95']}ms</code>\n"
+        f"📞 <b>𝖵𝖢 𝖩𝗈𝗂𝗇:</b> <code>p50={s['vc_join_ms']['p50']}ms · p95={s['vc_join_ms']['p95']}ms</code>\n"
+        f"🎵 <b>𝖢𝗆𝖽→𝖠𝗎𝖽𝗂𝗈:</b> <code>p50={s['cmd_to_audio_ms']['p50']}ms · p95={s['cmd_to_audio_ms']['p95']}ms</code>\n"
+        f"⏭ <b>𝖳𝗋𝖺𝗇𝗌𝗂𝗍𝗂𝗈𝗇:</b> <code>p50={s['transition_ms']['p50']}ms · p95={s['transition_ms']['p95']}ms</code>\n\n"
+        f"💓 <b>𝖫𝗈𝗈𝗉 𝖫𝖺𝗀:</b> <code>{lp['current_lag_ms']}ms</code> (𝗆𝖺𝗑 <code>{lp['max_lag_ms']}ms</code>, &gt;100ms: <code>{lp['lag_spikes_over_100ms']}</code>)\n"
+        f"🎛 <b>𝖠𝖼𝗍𝗂𝗏𝖾 𝖥𝖥𝗆𝗉𝖾𝗀:</b> <code>{s['active_ffmpeg']}</code> · <b>𝖳𝖺𝗌𝗄𝗌:</b> <code>{s['tracked_tasks']}</code>\n"
+        f"🗄 <b>𝖢𝖺𝖼𝗁𝖾 𝖧𝗂𝗍 𝖱𝖺𝗍𝖾:</b> <code>{s['cache_hit_rate']}%</code> (<code>{s['cache_hits']}/{s['cache_hits'] + s['cache_misses']}</code>)"
+    )
+    await m.reply_text(text)
 
 
 @app.on_message(filters.command(["broadcast", "gcast"]) & app.sudoers)

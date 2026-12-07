@@ -13,11 +13,26 @@ import aiohttp
 from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from py_yt import Playlist, VideosSearch
 
 from violetmusic import config, logger
+from violetmusic.core.perf import (
+    INTERACTIVE_RESOLVE_SEM,
+    PREFETCH_RESOLVE_SEM,
+    dec_ffmpeg,
+    inc_ffmpeg,
+    record_cache_hit,
+    record_cache_miss,
+    record_metric,
+    spawn_tracked_task,
+)
 from violetmusic.helpers import ExternalMediaApi, Track, utils
+
+
+def sanitize_error(msg: str) -> str:
+    return re.sub(r"https?://[^\s]+", "<url>", str(msg or ""))
 
 
 class YouTube:
@@ -30,10 +45,12 @@ class YouTube:
         self.warned = False
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
-        self._search_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
-        self._cache_ttl = 3600
-        self._cache_max = 512
-        self._stream_cache: OrderedDict[str, tuple[str, str, str, str, float]] = OrderedDict()
+        self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
+        self._search_cache = self._metadata_cache
+        self._cache_ttl = 1800
+        self._cache_max = 300
+        self._stream_url_cache: OrderedDict[str, tuple[str, str, str, str, float]] = OrderedDict()
+        self._stream_cache = self._stream_url_cache
         self._stream_cache_ttl = 4 * 3600
         self._stream_cache_max = 250
         self._bg_tasks: set[asyncio.Task] = set()
@@ -175,16 +192,20 @@ class YouTube:
         return bool(re.match(self.iregex, url))
 
     async def search(self, query: str, m_id: int, video: bool = False) -> Track | None:
+        t0 = time.perf_counter()
         cache_key = (query.strip().lower(), video)
         now = time.monotonic()
-        cached = self._search_cache.get(cache_key)
+        cached = self._metadata_cache.get(cache_key)
         if cached is not None:
             ts, cached_track = cached
             if now - ts < self._cache_ttl:
-                self._search_cache.move_to_end(cache_key)
+                self._metadata_cache.move_to_end(cache_key)
+                record_cache_hit()
+                record_metric("search_ms", (time.perf_counter() - t0) * 1000.0)
                 return replace(cached_track, message_id=m_id, file_path=None, user=None, time=0)
-            self._search_cache.pop(cache_key, None)
+            self._metadata_cache.pop(cache_key, None)
 
+        record_cache_miss()
         try:
             _search = VideosSearch(query, limit=1, with_live=False)
             results = await _search.next()
@@ -204,9 +225,10 @@ class YouTube:
                 view_count=data.get("viewCount", {}).get("short"),
                 video=video,
             )
-            self._search_cache[cache_key] = (now, replace(track, message_id=0))
-            if len(self._search_cache) > self._cache_max:
-                self._search_cache.popitem(last=False)
+            self._metadata_cache[cache_key] = (now, replace(track, message_id=0))
+            if len(self._metadata_cache) > self._cache_max:
+                self._metadata_cache.popitem(last=False)
+            record_metric("search_ms", (time.perf_counter() - t0) * 1000.0)
             return track
         return None
 
@@ -534,7 +556,7 @@ class YouTube:
                 "-loglevel",
                 "error",
                 "-threads",
-                "0",
+                "2",
                 "-i",
                 source_path,
                 "-vn",
@@ -549,7 +571,7 @@ class YouTube:
                 "-vbr",
                 "on",
                 "-compression_level",
-                "6",
+                "5",
                 "-application",
                 "audio",
             ]
@@ -590,6 +612,7 @@ class YouTube:
             cmd = _build_transcode_cmd(with_filters=has_filters)
 
         extracted_ok = False
+        inc_ffmpeg()
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if (proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0) and has_filters:
@@ -597,7 +620,7 @@ class YouTube:
                     logger.debug(
                         "FFmpeg filter chain failed for %s, retrying plain Opus: %s",
                         video_id,
-                        proc.stderr.strip(),
+                        sanitize_error(proc.stderr.strip()),
                     )
                 if tmp_path.exists():
                     try:
@@ -616,15 +639,17 @@ class YouTube:
                 extracted_ok = True
                 return str(out_path)
             if proc.stderr:
+                last_line = proc.stderr.strip().splitlines()[-1]
                 logger.warning(
                     "FFmpeg audio extraction failed for %s (code %s): %s",
                     video_id,
                     proc.returncode,
-                    proc.stderr.strip(),
+                    sanitize_error(last_line),
                 )
         except Exception as ex:
-            logger.warning("FFmpeg audio extraction failed for %s: %s", video_id, ex)
+            logger.warning("FFmpeg audio extraction failed for %s: %s", video_id, sanitize_error(ex))
         finally:
+            dec_ffmpeg()
             if tmp_path.exists():
                 try:
                     os.remove(tmp_path)
@@ -662,22 +687,38 @@ class YouTube:
             )
         return await asyncio.shield(task)
 
-    async def get_stream_url(self, video_id: str, video: bool = False) -> str | None:
+    @staticmethod
+    def _is_stream_url_fresh(stream_url: str) -> bool:
+        try:
+            qs = parse_qs(urlparse(stream_url).query)
+            exp_vals = qs.get("expire")
+            if exp_vals and exp_vals[0].isdigit():
+                return int(exp_vals[0]) - time.time() > 180
+        except Exception:
+            pass
+        return True
+
+    async def get_stream_url(
+        self,
+        video_id: str,
+        video: bool = False,
+        use_prefetch_sem: bool = False,
+    ) -> str | None:
         t0 = time.perf_counter()
         cache_key = f"{video_id}:{'v' if video else 'a'}"
-        cached = self._stream_cache.get(cache_key)
+        cached = self._stream_url_cache.get(cache_key)
         if cached is not None:
             stream_url, _, _, _, ts = cached
-            if time.time() - ts < self._stream_cache_ttl:
-                self._stream_cache.move_to_end(cache_key)
-                logger.info(
-                    "get_stream_url lru_hit (%s) in %.0fms",
-                    video_id,
-                    (time.perf_counter() - t0) * 1000,
-                )
+            if time.time() - ts < self._stream_cache_ttl and self._is_stream_url_fresh(stream_url):
+                self._stream_url_cache.move_to_end(cache_key)
+                record_cache_hit()
+                elapsed = (time.perf_counter() - t0) * 1000
+                record_metric("resolve_ms", elapsed)
+                logger.info("get_stream_url lru_hit (%s) in %.0fms", video_id, elapsed)
                 return stream_url
-            self._stream_cache.pop(cache_key, None)
+            self._stream_url_cache.pop(cache_key, None)
 
+        record_cache_miss()
         url = self.base + video_id
         cookie = self.get_cookies()
         opts: dict = {
@@ -685,7 +726,8 @@ class YouTube:
             "noplaylist": True,
             "skip_download": True,
             "no_warnings": True,
-            "socket_timeout": 5,
+            "source_address": "0.0.0.0",
+            "socket_timeout": 8,
             "extractor_retries": 1,
             "retries": 1,
             "nocheckcertificate": True,
@@ -693,7 +735,7 @@ class YouTube:
             "format": (
                 "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]"
                 if video
-                else "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio"
+                else "bestaudio[ext=webm][acodec=opus]/bestaudio[ext=m4a]/bestaudio"
             ),
         }
         if config.YTDLP_PROXY_URL:
@@ -716,28 +758,30 @@ class YouTube:
                     return None
             return None
 
+        sem = PREFETCH_RESOLVE_SEM if use_prefetch_sem else INTERACTIVE_RESOLVE_SEM
         try:
-            extracted = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=5.0)
+            async with sem:
+                extracted = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=8.5)
         except asyncio.TimeoutError:
-            logger.warning(
-                "get_stream_url timed out after %.0fms for %s",
-                (time.perf_counter() - t0) * 1000,
-                video_id,
-            )
+            elapsed = (time.perf_counter() - t0) * 1000
+            logger.warning("get_stream_url timed out after %.0fms for %s", elapsed, video_id)
             return None
 
         stream_url = None
         if extracted:
             stream_url, title, dur, ch = extracted
-            self._stream_cache[cache_key] = (stream_url, title, dur, ch, time.time())
-            if len(self._stream_cache) > self._stream_cache_max:
-                self._stream_cache.popitem(last=False)
+            self._stream_url_cache[cache_key] = (stream_url, title, dur, ch, time.time())
+            if len(self._stream_url_cache) > self._stream_cache_max:
+                self._stream_url_cache.popitem(last=False)
 
+        elapsed = (time.perf_counter() - t0) * 1000
+        if stream_url:
+            record_metric("resolve_ms", elapsed)
         logger.info(
             "get_stream_url %s (%s) in %.0fms",
             "hit" if stream_url else "miss",
             video_id,
-            (time.perf_counter() - t0) * 1000,
+            elapsed,
         )
         return stream_url
 
@@ -747,16 +791,18 @@ class YouTube:
         async def _bg():
             try:
                 await self.download(
-                    video_id, video=False, title=title, artist=artist
+                    video_id,
+                    video=False,
+                    title=title,
+                    artist=artist,
+                    use_prefetch_sem=True,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
-                logger.debug("Background cache failed for %s: %s", video_id, ex)
+                logger.debug("Background cache failed for %s: %s", video_id, sanitize_error(ex))
 
-        task = asyncio.create_task(_bg())
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        spawn_tracked_task(_bg(), name=f"bg_cache:{video_id}")
 
     async def download(
         self,
@@ -764,6 +810,7 @@ class YouTube:
         video: bool = False,
         title: str = "",
         artist: str = "",
+        use_prefetch_sem: bool = False,
     ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import get_valid_cached_audio
@@ -777,7 +824,13 @@ class YouTube:
         task = self._inflight.get(key)
         if task is None or task.done():
             task = asyncio.create_task(
-                self._download_impl(video_id, video, title=title, artist=artist)
+                self._download_impl(
+                    video_id,
+                    video,
+                    title=title,
+                    artist=artist,
+                    use_prefetch_sem=use_prefetch_sem,
+                )
             )
             self._inflight[key] = task
             task.add_done_callback(
@@ -796,6 +849,7 @@ class YouTube:
         video: bool = False,
         title: str = "",
         artist: str = "",
+        use_prefetch_sem: bool = False,
     ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import (
@@ -826,7 +880,8 @@ class YouTube:
                 "noplaylist": True,
                 "nopart": True,
                 "updatetime": False,
-                "socket_timeout": 10,
+                "source_address": "0.0.0.0",
+                "socket_timeout": 8,
                 "retries": 2,
                 "fragment_retries": 2,
                 "concurrent_fragment_downloads": 4,
@@ -874,7 +929,9 @@ class YouTube:
                         return None
                 return filename if Path(filename).exists() else self._find_cached_file(video_id, video)
 
-            source_path = await asyncio.to_thread(_download)
+            sem = PREFETCH_RESOLVE_SEM if use_prefetch_sem else INTERACTIVE_RESOLVE_SEM
+            async with sem:
+                source_path = await asyncio.to_thread(_download)
             title = extracted_meta["title"]
             artist = extracted_meta["artist"]
 

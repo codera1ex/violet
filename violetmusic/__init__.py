@@ -79,6 +79,13 @@ async def stop() -> None:
     except Exception:
         pass
 
+    try:
+        from violetmusic.core.perf import cancel_all_tracked_tasks, stop_loop_monitor
+        await stop_loop_monitor()
+        await cancel_all_tracked_tasks()
+    except Exception:
+        pass
+
     for task in tasks:
         task.cancel()
         try:

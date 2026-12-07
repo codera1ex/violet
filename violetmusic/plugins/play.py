@@ -3,11 +3,13 @@
 
 
 import asyncio
+import time
 from pathlib import Path
 
 from pyrogram import filters, types
 
 from violetmusic import anon, app, config, db, lang, queue, tg, yt
+from violetmusic.core.perf import spawn_tracked_task
 from violetmusic.helpers import buttons, utils
 from violetmusic.helpers._play import checkUB
 
@@ -35,9 +37,11 @@ async def play_hndlr(
     video: bool = False,
     url: str = None,
 ) -> None:
+    cmd_start_ts = time.perf_counter()
+    anon.cancel_idle_leave(m.chat.id)
     prewarm_task = (
-        asyncio.create_task(anon.prewarm_call(m.chat.id))
-        if not await db.get_call(m.chat.id)
+        spawn_tracked_task(anon.prewarm_call(m.chat.id), name=f"prewarm:{m.chat.id}")
+        if m.chat.id not in anon._assistant_vc_connected and not await db.get_call(m.chat.id)
         else None
     )
     sent = await m.reply_text(m.lang["play_searching"])
@@ -91,29 +95,22 @@ async def play_hndlr(
         )
 
     if await db.is_logger():
-        await utils.play_log(m, sent.link, file.title, file.duration)
-
-    if m.from_user and file.id:
-        from violetmusic.plugins.discover import record_and_announce_streak
-
-        asyncio.create_task(
-            record_and_announce_streak(
-                chat_id=m.chat.id,
-                user=m.from_user,
-                video_id=file.id,
-                title=file.title or "Unknown",
-                channel_name=getattr(file, "channel_name", "") or "",
-                is_group=True,
-            )
+        spawn_tracked_task(
+            utils.play_log(m, sent.link, file.title, file.duration),
+            name=f"play_log:{m.chat.id}",
         )
 
     file.user = mention
+    should_play_now = False
     async with utils.get_chat_lock(m.chat.id):
         if force:
+            anon.bump_generation(m.chat.id)
             queue.force_add(m.chat.id, file)
+            should_play_now = True
+            expected_gen = anon.get_generation(m.chat.id)
         else:
             position = queue.add(m.chat.id, file)
-
+            expected_gen = anon.get_generation(m.chat.id)
             if position != 0 or await db.get_call(m.chat.id):
                 anon.invalidate_autoplay(m.chat.id)
                 await utils.safe_edit_message(
@@ -138,30 +135,68 @@ async def play_hndlr(
                 from violetmusic.plugins.misc import schedule_prefetch
 
                 schedule_prefetch(m.chat.id, lookahead=1)
+                if m.from_user and file.id:
+                    from violetmusic.plugins.discover import record_and_announce_streak
+
+                    spawn_tracked_task(
+                        record_and_announce_streak(
+                            chat_id=m.chat.id,
+                            user=m.from_user,
+                            video_id=file.id,
+                            title=file.title or "Unknown",
+                            channel_name=getattr(file, "channel_name", "") or "",
+                            is_group=True,
+                        ),
+                        name=f"streak:{m.chat.id}",
+                    )
                 return
+            should_play_now = True
 
-        if not file.file_path:
-            if prewarm_task is not None:
-                file.file_path, _ = await asyncio.gather(
-                    anon.resolve_playable_path(file),
-                    prewarm_task,
-                )
-            elif not await db.get_call(m.chat.id):
-                file.file_path, _ = await asyncio.gather(
-                    anon.resolve_playable_path(file),
-                    anon.prewarm_call(m.chat.id),
-                )
-            else:
-                file.file_path = await anon.resolve_playable_path(file)
+    if should_play_now and not file.file_path:
+        if prewarm_task is not None:
+            file.file_path, _ = await asyncio.gather(
+                anon.resolve_playable_path(file),
+                prewarm_task,
+            )
+        elif m.chat.id not in anon._assistant_vc_connected and not await db.get_call(m.chat.id):
+            file.file_path, _ = await asyncio.gather(
+                anon.resolve_playable_path(file),
+                anon.prewarm_call(m.chat.id),
+            )
+        else:
+            file.file_path = await anon.resolve_playable_path(file)
 
-        await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
-        if not tracks:
-            return
-        added = playlist_to_queue(m.chat.id, tracks)
-        await utils.safe_send(
-            chat_id=m.chat.id,
-            text=m.lang["playlist_queued"].format(len(tracks)) + added,
+    if anon.get_generation(m.chat.id) != expected_gen:
+        return
+
+    await anon.play_media(
+        chat_id=m.chat.id,
+        message=sent,
+        media=file,
+        cmd_start_ts=cmd_start_ts,
+    )
+    if m.from_user and file.id:
+        from violetmusic.plugins.discover import record_and_announce_streak
+
+        spawn_tracked_task(
+            record_and_announce_streak(
+                chat_id=m.chat.id,
+                user=m.from_user,
+                video_id=file.id,
+                title=file.title or "Unknown",
+                channel_name=getattr(file, "channel_name", "") or "",
+                is_group=True,
+            ),
+            name=f"streak:{m.chat.id}",
         )
-        from violetmusic.plugins.misc import schedule_prefetch
+    if not tracks:
+        return
+    async with utils.get_chat_lock(m.chat.id):
+        added = playlist_to_queue(m.chat.id, tracks)
+    await utils.safe_send(
+        chat_id=m.chat.id,
+        text=m.lang["playlist_queued"].format(len(tracks)) + added,
+    )
+    from violetmusic.plugins.misc import schedule_prefetch
 
-        schedule_prefetch(m.chat.id, lookahead=1)
+    schedule_prefetch(m.chat.id, lookahead=1)

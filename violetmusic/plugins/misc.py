@@ -8,12 +8,19 @@ import asyncio
 from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, config, db, lang, logger, queue, tasks, userbot, yt
+from violetmusic.core.perf import spawn_tracked_task
 from violetmusic.helpers import buttons, utils
 from violetmusic.helpers._media_cache import media_cache_cleanup_loop
 
 
 _prefetch_tasks: dict[int, asyncio.Task] = {}
 _idle_since: dict[int, float] = {}
+
+
+def cancel_chat_prefetch(chat_id: int) -> None:
+    task = _prefetch_tasks.pop(chat_id, None)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 def cancel_prefetch_tasks() -> None:
@@ -32,12 +39,17 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 1) -> None:
             if not track or track.file_path or not track.id or track.user == "✨ Autoplay":
                 continue
             try:
-                track.file_path = await yt.download(
-                    track.id,
-                    video=track.video,
-                    title=track.title or "",
-                    artist=getattr(track, "channel_name", "") or "",
+                stream_url = await yt.get_stream_url(
+                    track.id, video=track.video, use_prefetch_sem=True
                 )
+                if stream_url:
+                    track.file_path = stream_url
+                    if not track.video:
+                        yt.schedule_background_cache(
+                            track.id,
+                            title=track.title or "",
+                            artist=getattr(track, "channel_name", "") or "",
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
@@ -54,7 +66,10 @@ def schedule_prefetch(chat_id: int, lookahead: int = 1) -> None:
     task = _prefetch_tasks.get(chat_id)
     if task is not None and not task.done():
         return
-    task = asyncio.create_task(_prefetch_upcoming(chat_id, lookahead=lookahead))
+    task = spawn_tracked_task(
+        _prefetch_upcoming(chat_id, lookahead=lookahead),
+        name=f"prefetch:{chat_id}",
+    )
     _prefetch_tasks[chat_id] = task
     task.add_done_callback(
         lambda done_task, cid=chat_id: (

@@ -32,5 +32,7 @@ async def _loop(_, m: types.Message):
 
     await db.set_loop(m.chat.id, loop)
     if loop == 0:
+        from violetmusic import anon
+        anon.bump_generation(m.chat.id)
         return await m.reply_text(m.lang["loop_off"].format(m.from_user.mention))
     await m.reply_text(m.lang["loop_set"].format(f"{loop}x", m.from_user.mention))

@@ -17,6 +17,8 @@ from pytgcalls.pytgcalls_session import PyTgCallsSession
 
 from violetmusic import (app, config, db, lang, logger,
                    queue, userbot, yt)
+from violetmusic.core.perf import record_metric, spawn_tracked_task
+from violetmusic.core.youtube import sanitize_error
 from violetmusic.helpers import Media, Track, buttons, utils
 
 
@@ -30,6 +32,55 @@ class TgCall(PyTgCalls):
         self._autoplay_prefetch_tasks: dict[int, asyncio.Task] = {}
         self._skip_votes: dict[int, tuple[str, set[int]]] = {}
         self.VOTE_SKIP_THRESHOLD = 3
+        self._assistant_member_chats: set[int] = set()
+        self._assistant_vc_connected: set[int] = set()
+        self._vc_join_locks: dict[int, asyncio.Lock] = {}
+        self._chat_generation: dict[int, int] = defaultdict(int)
+        self._idle_leave_tasks: dict[int, asyncio.Task] = {}
+
+    def get_vc_join_lock(self, chat_id: int) -> asyncio.Lock:
+        lock = self._vc_join_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._vc_join_locks[chat_id] = lock
+        return lock
+
+    def get_generation(self, chat_id: int) -> int:
+        return self._chat_generation[chat_id]
+
+    def bump_generation(self, chat_id: int) -> int:
+        self._chat_generation[chat_id] += 1
+        return self._chat_generation[chat_id]
+
+    def cancel_idle_leave(self, chat_id: int) -> None:
+        task = self._idle_leave_tasks.pop(chat_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_idle_leave(self, chat_id: int, delay: int = 45) -> None:
+        self.cancel_idle_leave(chat_id)
+
+        async def _idle_leave() -> None:
+            try:
+                await asyncio.sleep(delay)
+                async with utils.get_chat_lock(chat_id):
+                    if await db.get_call(chat_id) or queue.get_queue(chat_id):
+                        return
+                    await self.stop(chat_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Idle VC leave error in %s: %s", chat_id, sanitize_error(ex))
+
+        task = spawn_tracked_task(_idle_leave(), name=f"idle_leave:{chat_id}")
+        self._idle_leave_tasks[chat_id] = task
+        task.add_done_callback(
+            lambda done_t, cid=chat_id: (
+                self._idle_leave_tasks.pop(cid, None)
+                if self._idle_leave_tasks.get(cid) is done_t
+                else None
+            )
+        )
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -105,12 +156,21 @@ class TgCall(PyTgCalls):
         return status == "passed", count, req
 
     async def stop(self, chat_id: int) -> None:
+        self.bump_generation(chat_id)
+        self.cancel_idle_leave(chat_id)
+        try:
+            from violetmusic.plugins.misc import cancel_chat_prefetch
+            cancel_chat_prefetch(chat_id)
+        except Exception:
+            pass
+
         client = await db.get_assistant(chat_id)
         queued_items = queue.get_queue(chat_id)
         queue.clear(chat_id)
         self.invalidate_autoplay(chat_id)
         self._consecutive_autoplay.pop(chat_id, None)
         self._skip_votes.pop(chat_id, None)
+        self._assistant_vc_connected.discard(chat_id)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
 
@@ -132,12 +192,13 @@ class TgCall(PyTgCalls):
 
 
     async def prewarm_call(self, chat_id: int) -> None:
-        if chat_id in db.active_calls:
+        if chat_id in self._assistant_vc_connected or chat_id in db.active_calls:
             return
         try:
             ub = await db.get_client(chat_id)
             if ub:
                 await ub.resolve_peer(chat_id)
+                self._assistant_member_chats.add(chat_id)
             await db.get_assistant(chat_id)
         except Exception:
             pass
@@ -198,8 +259,11 @@ class TgCall(PyTgCalls):
         message: Message,
         media: Media | Track,
         seek_time: int = 0,
+        cmd_start_ts: float | None = None,
     ) -> None:
         t0 = time.perf_counter()
+        self.cancel_idle_leave(chat_id)
+        expected_gen = self.get_generation(chat_id)
         client = await db.get_assistant(chat_id)
         _lang = await lang.get_lang(chat_id)
 
@@ -209,7 +273,16 @@ class TgCall(PyTgCalls):
             )
             return await self.play_next(chat_id)
 
-        def _build_stream(path: str) -> types.MediaStream:
+        is_remote = media.file_path.startswith(("http://", "https://"))
+
+        def _build_stream(path: str, remote_flag: bool) -> types.MediaStream:
+            ff_parts = []
+            if seek_time > 1:
+                ff_parts.append(f"-ss {seek_time}")
+            if remote_flag:
+                ff_parts.append(
+                    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -probesize 131072 -analyzeduration 500000"
+                )
             return types.MediaStream(
                 media_path=path,
                 audio_parameters=types.AudioQuality.HIGH,
@@ -220,39 +293,52 @@ class TgCall(PyTgCalls):
                     if media.video
                     else types.MediaStream.Flags.IGNORE
                 ),
-                ffmpeg_parameters=f"-ss {seek_time}" if seek_time > 1 else None,
+                ffmpeg_parameters=" ".join(ff_parts) if ff_parts else None,
             )
 
-        is_remote = media.file_path.startswith(("http://", "https://"))
         try:
             t_play = time.perf_counter()
-            try:
-                await client.play(
-                    chat_id=chat_id,
-                    stream=_build_stream(media.file_path),
-                    config=types.GroupCallConfig(auto_start=False),
-                )
-            except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
-                raise
-            except Exception:
-                if not is_remote or not media.id:
+            async with self.get_vc_join_lock(chat_id):
+                if self.get_generation(chat_id) != expected_gen:
+                    logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
+                    return
+                try:
+                    await client.play(
+                        chat_id=chat_id,
+                        stream=_build_stream(media.file_path, is_remote),
+                        config=types.GroupCallConfig(auto_start=False),
+                    )
+                except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
                     raise
-                yt._stream_cache.pop(f"{media.id}:{'v' if media.video else 'a'}", None)
-                local_path = await yt.download(
-                    media.id,
-                    video=media.video,
-                    title=media.title or "",
-                    artist=getattr(media, "channel_name", "") or "",
-                )
-                if not local_path:
-                    raise
-                media.file_path = local_path
-                await client.play(
-                    chat_id=chat_id,
-                    stream=_build_stream(local_path),
-                    config=types.GroupCallConfig(auto_start=False),
-                )
+                except Exception as stream_err:
+                    if not is_remote or not media.id:
+                        raise
+                    logger.debug(
+                        "Remote stream failed in %s (%s), falling back to local: %s",
+                        chat_id,
+                        media.id,
+                        sanitize_error(stream_err),
+                    )
+                    yt._stream_url_cache.pop(f"{media.id}:{'v' if media.video else 'a'}", None)
+                    local_path = await yt.download(
+                        media.id,
+                        video=media.video,
+                        title=media.title or "",
+                        artist=getattr(media, "channel_name", "") or "",
+                    )
+                    if not local_path or self.get_generation(chat_id) != expected_gen:
+                        raise
+                    media.file_path = local_path
+                    await client.play(
+                        chat_id=chat_id,
+                        stream=_build_stream(local_path, False),
+                        config=types.GroupCallConfig(auto_start=False),
+                    )
+            self._assistant_vc_connected.add(chat_id)
             play_ms = (time.perf_counter() - t_play) * 1000
+            record_metric("vc_join_ms", play_ms)
+            if cmd_start_ts is not None:
+                record_metric("cmd_to_audio_ms", (time.perf_counter() - cmd_start_ts) * 1000.0)
 
             if not seek_time:
                 media.time = 1
@@ -335,19 +421,22 @@ class TgCall(PyTgCalls):
             )
             await self.play_next(chat_id)
         except exceptions.NoActiveGroupCall:
+            self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
             await utils.safe_edit_message(message, _lang["error_no_audio"])
             await self.play_next(chat_id)
         except (ConnectionError, ConnectionNotFound, TelegramServerError):
+            self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_tg_server"])
         except RTMPStreamingUnsupported:
+            self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_rtmp"])
         except Exception as ex:
-            logger.warning("Playback failed in %s: %s", chat_id, ex)
+            logger.warning("Playback failed in %s: %s", chat_id, sanitize_error(ex))
             await self.play_next(chat_id)
 
 
@@ -423,7 +512,20 @@ class TgCall(PyTgCalls):
         await self.play_media(chat_id, msg, next_track)
         return True
 
-    async def play_next(self, chat_id: int, allow_autoplay: bool = True) -> None:
+    async def play_next(
+        self,
+        chat_id: int,
+        allow_autoplay: bool = True,
+        _fallback_depth: int = 0,
+    ) -> None:
+        t_tr = time.perf_counter()
+        expected_gen = self.bump_generation(chat_id)
+        try:
+            from violetmusic.plugins.misc import cancel_chat_prefetch
+            cancel_chat_prefetch(chat_id)
+        except Exception:
+            pass
+
         if loop := await db.get_loop(chat_id):
             await db.set_loop(chat_id, loop - 1)
             return await self.replay(chat_id)
@@ -444,10 +546,15 @@ class TgCall(PyTgCalls):
             ):
                 try:
                     if await self._try_autoplay(chat_id, finished):
+                        record_metric("transition_ms", (time.perf_counter() - t_tr) * 1000.0)
                         return
                 except Exception as ex:
-                    logger.debug("Autoplay failed in %s: %s", chat_id, ex)
-            return await self.stop(chat_id)
+                    logger.debug("Autoplay failed in %s: %s", chat_id, sanitize_error(ex))
+            self._skip_votes.pop(chat_id, None)
+            await db.remove_call(chat_id)
+            await db.set_loop(chat_id, 0)
+            self.schedule_idle_leave(chat_id, delay=45)
+            return
 
         try:
             if media.message_id:
@@ -463,23 +570,24 @@ class TgCall(PyTgCalls):
         _lang = await lang.get_lang(chat_id)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_next"])
         if not media.file_path:
-            media.file_path = await yt.download(
-                media.id,
-                video=media.video,
-                title=media.title or "",
-                artist=getattr(media, "channel_name", "") or "",
-            )
+            media.file_path = await self.resolve_playable_path(media)
+            if self.get_generation(chat_id) != expected_gen:
+                return
             if not media.file_path:
-                try:
-                    await msg.edit_text(
-                        _lang["error_no_file"].format(config.SUPPORT_CHAT)
+                await utils.safe_edit_message(
+                    msg, _lang["error_no_file"].format(config.SUPPORT_CHAT)
+                )
+                if _fallback_depth < 2:
+                    return await self.play_next(
+                        chat_id,
+                        allow_autoplay=allow_autoplay,
+                        _fallback_depth=_fallback_depth + 1,
                     )
-                except Exception:
-                    pass
-                return await self.play_next(chat_id)
+                return await self.stop(chat_id)
 
         media.message_id = msg.id
         await self.play_media(chat_id, msg, media)
+        record_metric("transition_ms", (time.perf_counter() - t_tr) * 1000.0)
 
 
     async def ping(self) -> float:
@@ -498,8 +606,14 @@ class TgCall(PyTgCalls):
                 if update.status in [
                     types.ChatUpdate.Status.KICKED,
                     types.ChatUpdate.Status.LEFT_GROUP,
+                ]:
+                    self._assistant_member_chats.discard(update.chat_id)
+                if update.status in [
+                    types.ChatUpdate.Status.KICKED,
+                    types.ChatUpdate.Status.LEFT_GROUP,
                     types.ChatUpdate.Status.CLOSED_VOICE_CHAT,
                 ]:
+                    self._assistant_vc_connected.discard(update.chat_id)
                     async with utils.get_chat_lock(update.chat_id):
                         await self.stop(update.chat_id)
 

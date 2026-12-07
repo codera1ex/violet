@@ -6,7 +6,7 @@ import asyncio
 
 from pyrogram import enums, errors, types
 
-from violetmusic import app, config, db, logger, queue, yt
+from violetmusic import anon, app, config, db, logger, queue, yt
 from violetmusic.helpers import utils
 
 
@@ -47,7 +47,7 @@ def checkUB(play):
             ):
                 return await m.reply_text(m.lang["play_admin"])
 
-        if chat_id not in db.active_calls:
+        if chat_id not in anon._assistant_vc_connected and chat_id not in db.active_calls and chat_id not in anon._assistant_member_chats:
             client = await db.get_client(chat_id)
             try:
                 member = await app.get_chat_member(chat_id, client.id)
@@ -68,9 +68,11 @@ def checkUB(play):
                                 f"@{client.username}" if client.username else None,
                             )
                         )
+                anon._assistant_member_chats.add(chat_id)
             except errors.ChatAdminRequired:
                 return await m.reply_text(m.lang["admin_required"])
             except (errors.UserNotParticipant, errors.exceptions.bad_request_400.UserNotParticipant):
+                anon._assistant_member_chats.discard(chat_id)
                 if m.chat.username:
                     invite_link = m.chat.username
                     try:
@@ -113,6 +115,7 @@ def checkUB(play):
 
                 await umm.delete()
                 await client.resolve_peer(chat_id)
+                anon._assistant_member_chats.add(chat_id)
 
         if await db.get_cmd_delete(chat_id):
             try:

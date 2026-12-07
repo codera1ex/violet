@@ -10,6 +10,7 @@ from contextlib import suppress
 from violetmusic import (anon, app, config, db, logger,
                    stop, thumb, userbot, yt)
 from violetmusic.core.dir import cleanup_stale_downloads
+from violetmusic.core.perf import start_loop_monitor
 from violetmusic.helpers._media_cache import purge_expired_media_cache
 from violetmusic.plugins import all_modules
 
@@ -29,6 +30,7 @@ async def idle():
 
 async def main():
     cleanup_stale_downloads()
+    start_loop_monitor()
     await db.connect()
     await asyncio.gather(
         purge_expired_media_cache(),

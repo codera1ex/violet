@@ -33,6 +33,10 @@ async def _clear_upcoming(_, m: types.Message):
         if not removed:
             return await m.reply_text("No upcoming tracks in queue to clear.")
 
+        from violetmusic.plugins.misc import cancel_chat_prefetch
+        cancel_chat_prefetch(m.chat.id)
+        anon.bump_generation(m.chat.id)
+
         for item in removed:
             anon.cleanup_file(item.file_path)
 
