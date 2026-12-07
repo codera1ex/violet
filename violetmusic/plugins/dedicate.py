@@ -5,7 +5,7 @@
 import asyncio
 import html
 import random
-from pyrogram import enums, filters, types
+from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, config, db, lang, logger, queue, yt
 from violetmusic.helpers import buttons, utils
@@ -27,7 +27,7 @@ DEDICATION_TEMPLATES: tuple[str, ...] = (
     "✨ 𝖳𝗁𝗂𝗌 𝗈𝗇𝖾'𝗌 𝖿𝗈𝗋 {receiver} · 𝗌𝖾𝗇𝗍 𝖻𝗒 {sender} — {track}",
     "🌙 𝖬𝗂𝖽𝗇𝗂𝗀𝗁𝗍 𝗆𝖾𝗅𝗈𝖽𝗒 𝖿𝗈𝗋 {receiver} · 𝖻𝗒 {sender} ({track})",
     "💞 𝖲𝗈𝗇𝗀 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇 · {sender} ➝ {receiver} — {track}",
-    "🎼 𝖳𝗎𝗇𝖾𝖽 𝖿𝗈𝗋 {receiver} · 𝖻𝗒 {sender} — {track}",
+    "🎼 𝖳𝗎𝗇𝖾𝖽 𝖿𝗋𝗈𝗆 {sender} 𝖿𝗈𝗋 {receiver} — {track}",
     "🌟 {sender} 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝖾𝖽 {track} 𝗍𝗈 {receiver}",
 )
 
@@ -77,14 +77,8 @@ async def _ensure_assistant_in_chat(m: types.Message) -> bool:
 
 async def _resolve_dedicate_target(
     m: types.Message,
-) -> tuple[types.User | None, str]:
-    if m.reply_to_message and m.reply_to_message.from_user:
-        query = " ".join(m.command[1:]).strip()
-        return m.reply_to_message.from_user, query
-
-    if len(m.command) < 3:
-        return None, ""
-
+) -> tuple[types.User | None, str, str | None]:
+    # 1. Explicit text_mention entity takes priority
     if m.entities:
         for ent in m.entities:
             if ent.type == enums.MessageEntityType.TEXT_MENTION and ent.user:
@@ -92,21 +86,36 @@ async def _resolve_dedicate_target(
                 mention_slice = raw_text[ent.offset : ent.offset + ent.length]
                 body = raw_text.split(None, 1)[1] if len(raw_text.split(None, 1)) > 1 else ""
                 query = body.replace(mention_slice, "", 1).strip()
-                return ent.user, query
+                return ent.user, query, None
 
-    target_token = m.command[1].strip()
-    query = " ".join(m.command[2:]).strip()
-    if not target_token.startswith("@") and not target_token.isdigit():
-        return None, ""
+    # 2. Explicit @username or numeric user ID in first argument
+    if len(m.command) >= 3:
+        target_token = m.command[1].strip()
+        if target_token.startswith("@") or target_token.isdigit():
+            query = " ".join(m.command[2:]).strip()
+            try:
+                target = int(target_token) if target_token.isdigit() else target_token
+                user = await app.get_users(target)
+                if isinstance(user, list):
+                    user = user[0] if user else None
+                if not user:
+                    return None, "", "💌 𝖴𝗌𝖾𝗋 𝗇𝗈𝗍 𝖿𝗈𝗎𝗇𝖽. 𝖢𝗁𝖾𝖼𝗄 𝗍𝗁𝖾 @𝗎𝗌𝖾𝗋𝗇𝖺𝗆𝖾."
+                return user, query, None
+            except (
+                errors.UsernameNotOccupied,
+                errors.UsernameInvalid,
+                errors.PeerIdInvalid,
+            ):
+                return None, "", "💌 𝖴𝗌𝖾𝗋 𝗇𝗈𝗍 𝖿𝗈𝗎𝗇𝖽. 𝖢𝗁𝖾𝖼𝗄 𝗍𝗁𝖾 @𝗎𝗌𝖾𝗋𝗇𝖺𝗆𝖾."
+            except Exception:
+                return None, "", "💌 𝖢𝗈𝗎𝗅𝖽 𝗇𝗈𝗍 𝗋𝖾𝗌𝗈𝗅𝗏𝖾 𝗍𝗁𝖺𝗍 𝗎𝗌𝖾𝗋."
 
-    try:
-        target = int(target_token) if target_token.isdigit() else target_token
-        user = await app.get_users(target)
-        if isinstance(user, list):
-            user = user[0] if user else None
-        return user, query
-    except Exception:
-        return None, ""
+    # 3. Reply mode fallback
+    if m.reply_to_message and m.reply_to_message.from_user:
+        query = " ".join(m.command[1:]).strip()
+        return m.reply_to_message.from_user, query, None
+
+    return None, "", None
 
 
 @app.on_message(filters.command(["dedicate"]) & filters.group & ~app.bl_users)
@@ -118,7 +127,10 @@ async def _dedicate(_, m: types.Message):
     if m.chat.type != enums.ChatType.SUPERGROUP:
         return await m.reply_text(m.lang["play_chat_invalid"])
 
-    receiver, query = await _resolve_dedicate_target(m)
+    receiver, query, err_msg = await _resolve_dedicate_target(m)
+    if err_msg:
+        return await m.reply_text(err_msg)
+
     if not receiver or not query:
         return await m.reply_text(
             "💌 𝖴𝗌𝖺𝗀𝖾: /dedicate @user <song> 𝗈𝗋 𝗋𝖾𝗉𝗅𝗒 𝗍𝗈 𝖺 𝗎𝗌𝖾𝗋"
@@ -143,7 +155,7 @@ async def _dedicate(_, m: types.Message):
         if not await db.get_call(m.chat.id):
             prewarm_task = asyncio.create_task(anon.prewarm_call(m.chat.id))
 
-        url = utils.get_url(m) or (query if yt.valid(query) else None)
+        url = query if yt.valid(query) else None
         file = await yt.search(url or query, sent.id, video=False)
         if not file:
             return await utils.safe_edit_message(
@@ -204,9 +216,9 @@ async def _dedicate(_, m: types.Message):
                 await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
 
         dedication_line = _format_dedication(recv_mention, sender_mention, safe_title)
-        await utils.safe_send(m.chat.id, dedication_line)
+        await m.reply_text(dedication_line)
     except Exception as exc:
-        logger.exception("Error in /dedicate for chat=%s: %s", m.chat.id, exc)
+        logger.exception("Dedicate command failed in chat=%s: %s", m.chat.id, exc)
         await utils.safe_edit_message(
             sent, "❌ 𝖢𝗈𝗎𝗅𝖽 𝗇𝗈𝗍 𝗌𝖾𝗇𝖽 𝖽𝖾𝖽𝗂𝖼𝖺𝗍𝗂𝗈𝗇. 𝖯𝗅𝖾𝖺𝗌𝖾 𝗍𝗋𝗒 𝖺𝗀𝖺𝗂𝗇."
         )
