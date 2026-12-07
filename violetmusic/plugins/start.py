@@ -8,11 +8,80 @@ from violetmusic import app, config, db, lang
 from violetmusic.helpers import buttons, utils
 
 
-@app.on_message(filters.command(["help"]) & filters.private & ~app.bl_users)
+HELP_TEXTS: dict[str, str] = {
+    "main": (
+        '<tg-emoji emoji-id="5258011929993026890">🎛</tg-emoji> <b>{name} — Commands</b>\n\n'
+        "<blockquote>Select a category below to view commands.\n"
+        "All menus update in place.</blockquote>"
+    ),
+    "playback": (
+        '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>Playback Controls</b>\n\n'
+        "<blockquote>"
+        "• <code>/play &lt;song/url&gt;</code> — Stream audio in VC\n"
+        "• <code>/vplay &lt;song/url&gt;</code> — Stream video in VC\n"
+        "• <code>/playforce</code> / <code>/vplayforce</code> — Play immediately\n"
+        "• <code>/pause</code> | <code>/resume</code> — Pause or resume\n"
+        "• <code>/skip</code> | <code>/stop</code> — Skip track or end VC\n"
+        "• <code>/seek &lt;sec&gt;</code> | <code>/seekback &lt;sec&gt;</code> — Seek\n"
+        "• <code>/loop &lt;0-10&gt;</code> — Loop current track"
+        "</blockquote>"
+    ),
+    "queue": (
+        '<tg-emoji emoji-id="5420315771991497307">📑</tg-emoji> <b>Queue Management</b>\n\n'
+        "<blockquote>"
+        "• <code>/queue</code> | <code>/playing</code> — View active queue\n"
+        "• <code>/shuffle</code> — Shuffle upcoming tracks\n"
+        "• <code>/clear</code> — Clear upcoming queue\n"
+        "• <code>/jump &lt;pos&gt;</code> — Jump to queue position"
+        "</blockquote>"
+    ),
+    "admin": (
+        "🛡 <b>Group &amp; Admin Controls</b>\n\n"
+        "<blockquote>"
+        "• <code>/settings</code> | <code>/playmode</code> — Group settings\n"
+        "• <code>/auth &lt;user&gt;</code> | <code>/unauth</code> — VC control access\n"
+        "• <code>/authlist</code> — View authorized users\n"
+        "• <code>/reload</code> — Refresh admin cache\n"
+        "• <code>/lang</code> — Change group language"
+        "</blockquote>"
+    ),
+    "audio": (
+        '<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Audio &amp; Queue Engine</b>\n\n'
+        "<blockquote>"
+        "• <b>Format:</b> 48 kHz Stereo Opus ({bitrate})\n"
+        "• <b>Cache:</b> 7-day local Opus reuse\n"
+        "• <b>Prefetch:</b> Lookahead=2 background prep\n"
+        "• <b>Auto-Leave:</b> 120s idle/empty VC cleanup"
+        "</blockquote>"
+    ),
+}
+
+
+def build_start_caption(user_name: str, private: bool) -> str:
+    if private:
+        return (
+            f'<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>{app.name}</b>\n\n'
+            f"<blockquote>Hey {user_name}, stream crisp 48 kHz Opus music in Telegram Voice Chats "
+            "with 7-day caching and zero-lag queue transitions.</blockquote>\n\n"
+            "Tap a button below to add me to a group or browse commands."
+        )
+    return (
+        f'<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>{app.name}</b>\n\n'
+        "<blockquote>Ready to stream in this group's Voice Chat.\n"
+        "Use <code>/play &lt;song or link&gt;</code> to start.</blockquote>"
+    )
+
+
+def build_help_caption(tab: str = "main") -> str:
+    template = HELP_TEXTS.get(tab, HELP_TEXTS["main"])
+    return template.format(name=app.name, bitrate=config.AUDIO_BITRATE)
+
+
+@app.on_message(filters.command(["help"]) & ~app.bl_users)
 @lang.language()
 async def _help(_, m: types.Message):
     await m.reply_text(
-        text=m.lang["help_menu"],
+        text=build_help_caption("main"),
         reply_markup=buttons.help_markup(m.lang),
     )
 
@@ -27,18 +96,21 @@ async def start(_, message: types.Message):
         return await _help(_, message)
 
     private = message.chat.type == enums.ChatType.PRIVATE
-    _text = (
-        message.lang["start_pm"].format(message.from_user.first_name, app.name)
-        if private
-        else message.lang["start_gp"].format(app.name)
-    )
-
+    caption = build_start_caption(message.from_user.first_name, private)
     key = buttons.start_key(message.lang, private)
-    await message.reply_photo(
-        photo=config.START_IMG,
-        caption=_text,
-        reply_markup=key,
-    )
+    banner = config.START_IMG or config.PING_IMG
+
+    if banner:
+        try:
+            await message.reply_photo(
+                photo=banner,
+                caption=caption,
+                reply_markup=key,
+            )
+        except Exception:
+            await message.reply_text(caption, reply_markup=key)
+    else:
+        await message.reply_text(caption, reply_markup=key)
 
     if private:
         if await db.is_user(message.from_user.id):

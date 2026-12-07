@@ -4,10 +4,11 @@
 
 import re
 
-from pyrogram import errors, filters, types
+from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, db, lang, queue, tg, yt
 from violetmusic.helpers import admin_check, buttons, can_manage_vc, utils
+from violetmusic.plugins.start import build_help_caption, build_start_caption
 
 
 @app.on_callback_query(filters.regex("cancel_dl") & ~app.bl_users)
@@ -17,7 +18,7 @@ async def cancel_dl(_, query: types.CallbackQuery):
     await tg.cancel(query)
 
 
-@app.on_callback_query(filters.regex("controls") & ~app.bl_users)
+@app.on_callback_query(filters.regex(r"^controls") & ~app.bl_users)
 @lang.language()
 @can_manage_vc
 async def _controls(_, query: types.CallbackQuery):
@@ -25,6 +26,14 @@ async def _controls(_, query: types.CallbackQuery):
     action, chat_id = args[1], int(args[2])
     qaction = len(args) == 4
     user = query.from_user.mention
+
+    if action == "close":
+        await utils.safe_answer_callback(query)
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
 
     if not await db.get_call(chat_id):
         try:
@@ -40,17 +49,34 @@ async def _controls(_, query: types.CallbackQuery):
 
     if action == "status":
         return await utils.safe_answer_callback(query)
-    await utils.safe_answer_callback(query, query.lang["processing"], show_alert=True)
+
+    if action == "queue":
+        items = queue.get_queue(chat_id)
+        if not items:
+            return await utils.safe_answer_callback(
+                query, query.lang["not_playing"], show_alert=True
+            )
+        lines = [f"1. {items[0].title[:28]} ({items[0].duration}) ▶"]
+        for idx, item in enumerate(items[1:6], start=2):
+            lines.append(f"{idx}. {item.title[:28]} ({item.duration})")
+        if len(items) > 6:
+            lines.append(f"... +{len(items) - 6} more")
+        return await utils.safe_answer_callback(
+            query, "\n".join(lines)[:200], show_alert=True
+        )
+
+    await utils.safe_answer_callback(query)
 
     async with utils.get_chat_lock(chat_id):
         if not await db.get_call(chat_id):
             return
 
+        status = None
+        reply = None
+
         if action == "pause":
             if not await db.playing(chat_id):
-                return await utils.safe_answer_callback(
-                    query, query.lang["play_already_paused"], show_alert=True
-                )
+                return
             await anon.pause(chat_id)
             if qaction:
                 return await utils.safe_edit_reply_markup(
@@ -63,9 +89,7 @@ async def _controls(_, query: types.CallbackQuery):
 
         elif action == "resume":
             if await db.playing(chat_id):
-                return await utils.safe_answer_callback(
-                    query, query.lang["play_not_paused"], show_alert=True
-                )
+                return
             await anon.resume(chat_id)
             if qaction:
                 return await utils.safe_edit_reply_markup(
@@ -79,6 +103,26 @@ async def _controls(_, query: types.CallbackQuery):
             await anon.play_next(chat_id)
             status = query.lang["skipped"]
             reply = query.lang["play_skipped"].format(user)
+
+        elif action == "loop":
+            curr_loop = await db.get_loop(chat_id)
+            next_loop = 1 if curr_loop == 0 else (3 if curr_loop == 1 else 0)
+            await db.set_loop(chat_id, next_loop)
+            status = f"🔁 Loop: {next_loop}x" if next_loop else "🔁 Loop: Off"
+            reply = (
+                f"🔁 Loop set to <b>{next_loop}x</b> by {user}"
+                if next_loop
+                else f"🔁 Loop disabled by {user}"
+            )
+
+        elif action == "shuffle":
+            count = queue.shuffle(chat_id)
+            status = f"🔀 Shuffled {count}" if count >= 2 else "🔀 Queue < 2"
+            reply = (
+                f"🔀 Shuffled <b>{count}</b> upcoming tracks by {user}"
+                if count >= 2
+                else f"🔀 Not enough upcoming tracks to shuffle ({user})"
+            )
 
         elif action == "force":
             pos, media = queue.check_item(chat_id, args[3])
@@ -117,13 +161,18 @@ async def _controls(_, query: types.CallbackQuery):
 
         try:
             if action in ["skip", "replay", "stop"]:
-                await query.message.reply_text(reply)
+                await utils.safe_send(chat_id, reply)
                 await query.message.delete()
-            else:
+            elif reply is not None:
+                raw_text = (
+                    query.message.caption.html
+                    if query.message.caption
+                    else (query.message.text.html if query.message.text else "")
+                )
                 mtext = re.sub(
                     r"\n\n<blockquote>.*?</blockquote>",
                     "",
-                    query.message.caption.html or query.message.text.html,
+                    raw_text,
                     flags=re.DOTALL,
                 )
                 keyboard = buttons.controls(
@@ -138,38 +187,125 @@ async def _controls(_, query: types.CallbackQuery):
             pass
 
 
-@app.on_callback_query(filters.regex("help") & ~app.bl_users)
+@app.on_callback_query(filters.regex(r"^ui\b") & ~app.bl_users)
+@lang.language()
+async def _ui_nav(_, query: types.CallbackQuery):
+    parts = query.data.split()
+    if len(parts) < 2:
+        return await utils.safe_answer_callback(query)
+
+    section = parts[1]
+    chat = query.message.chat
+    private = chat.type == enums.ChatType.PRIVATE
+
+    if section == "settings":
+        if private:
+            return await utils.safe_answer_callback(query)
+        admins = await db.get_admins(chat.id)
+        if query.from_user.id not in admins and query.from_user.id not in app.sudoers:
+            return await utils.safe_answer_callback(
+                query, query.lang["user_no_perms"], show_alert=True
+            )
+        await utils.safe_answer_callback(query)
+        admin_only = await db.get_play_mode(chat.id)
+        cmd_delete = await db.get_cmd_delete(chat.id)
+        _language = await db.get_lang(chat.id)
+        return await utils.safe_edit_message(
+            query.message,
+            query.lang["start_settings"].format(chat.title),
+            reply_markup=buttons.settings_markup(
+                query.lang,
+                admin_only,
+                cmd_delete,
+                _language,
+                chat.id,
+                from_start=True,
+            ),
+        )
+
+    await utils.safe_answer_callback(query)
+
+    if section == "close":
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    if section == "home":
+        caption = build_start_caption(query.from_user.first_name, private)
+        return await utils.safe_edit_message(
+            query.message,
+            caption,
+            reply_markup=buttons.start_key(query.lang, private),
+        )
+
+    if section == "help":
+        tab = parts[2] if len(parts) > 2 else "main"
+        from_start = "start" in parts[3:]
+        if tab == "main":
+            return await utils.safe_edit_message(
+                query.message,
+                build_help_caption("main"),
+                reply_markup=buttons.help_markup(
+                    query.lang, back=False, from_start=from_start
+                ),
+            )
+        return await utils.safe_edit_message(
+            query.message,
+            build_help_caption(tab),
+            reply_markup=buttons.help_markup(
+                query.lang, back=True, from_start=from_start
+            ),
+        )
+
+
+@app.on_callback_query(filters.regex(r"^help") & ~app.bl_users)
 @lang.language()
 async def _help(_, query: types.CallbackQuery):
     data = query.data.split()
-    if len(data) == 1:
-        return await query.answer(url=f"https://t.me/{app.username}?start=help")
+    await utils.safe_answer_callback(query)
 
-    if data[1] == "back":
-        return await query.edit_message_text(
-            text=query.lang["help_menu"], reply_markup=buttons.help_markup(query.lang)
+    if len(data) == 1 or data[1] == "back":
+        return await utils.safe_edit_message(
+            query.message,
+            build_help_caption("main"),
+            reply_markup=buttons.help_markup(query.lang),
         )
-    elif data[1] == "close":
+    if data[1] == "close":
         try:
             await query.message.delete()
-            return await query.message.reply_to_message.delete()
         except Exception:
-            return
+            pass
+        return
 
-    await query.edit_message_text(
-        text=query.lang[f"help_{data[1]}"],
-        reply_markup=buttons.help_markup(query.lang, True),
+    tab_map = {
+        "play": "playback",
+        "queue": "queue",
+        "admins": "admin",
+        "auth": "admin",
+        "blist": "admin",
+        "lang": "admin",
+        "ping": "audio",
+        "stats": "audio",
+        "sudo": "admin",
+    }
+    tab = tab_map.get(data[1], "main")
+    await utils.safe_edit_message(
+        query.message,
+        build_help_caption(tab),
+        reply_markup=buttons.help_markup(query.lang, back=(tab != "main")),
     )
 
 
-@app.on_callback_query(filters.regex("settings") & ~app.bl_users)
+@app.on_callback_query(filters.regex(r"^settings") & ~app.bl_users)
 @lang.language()
 @admin_check
 async def _settings_cb(_, query: types.CallbackQuery):
     cmd = query.data.split()
     if len(cmd) == 1:
         return await utils.safe_answer_callback(query)
-    await utils.safe_answer_callback(query, query.lang["processing"], show_alert=True)
+    await utils.safe_answer_callback(query)
 
     chat_id = query.message.chat.id
     _admin = await db.get_play_mode(chat_id)

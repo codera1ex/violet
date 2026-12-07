@@ -214,8 +214,19 @@ class Utilities:
         reply_markup: types.InlineKeyboardMarkup | None = None,
         **kwargs,
     ) -> types.Message | None:
+        is_media = bool(
+            getattr(message, "photo", None)
+            or getattr(message, "video", None)
+            or getattr(message, "animation", None)
+            or getattr(message, "document", None)
+            or getattr(message, "audio", None)
+        )
         for attempt in range(2):
             try:
+                if is_media:
+                    return await message.edit_caption(
+                        caption=text, reply_markup=reply_markup, **kwargs
+                    )
                 return await message.edit_text(
                     text, reply_markup=reply_markup, **kwargs
                 )
