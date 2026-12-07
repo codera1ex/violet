@@ -96,6 +96,7 @@ async def play_hndlr(
             position = queue.add(m.chat.id, file)
 
             if position != 0 or await db.get_call(m.chat.id):
+                anon.invalidate_autoplay(m.chat.id)
                 await utils.safe_edit_message(
                     sent,
                     m.lang["play_queued"].format(

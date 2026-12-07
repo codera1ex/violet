@@ -27,6 +27,8 @@ class TgCall(PyTgCalls):
         self._history: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=30))
         self._title_history: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=30))
         self._consecutive_autoplay: dict[int, int] = defaultdict(int)
+        self._staged_autoplay: dict[int, Track] = {}
+        self._autoplay_prefetch_tasks: dict[int, asyncio.Task] = {}
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -60,10 +62,79 @@ class TgCall(PyTgCalls):
         except OSError:
             pass
 
+    def invalidate_autoplay(self, chat_id: int) -> None:
+        self._staged_autoplay.pop(chat_id, None)
+        task = self._autoplay_prefetch_tasks.pop(chat_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_autoplay_prefetch(
+        self, chat_id: int, current_media: Media | Track
+    ) -> None:
+        if not current_media or not current_media.id or not current_media.title:
+            return
+        if len(queue.get_queue(chat_id)) > 1:
+            return
+        if chat_id in self._staged_autoplay:
+            return
+        existing = self._autoplay_prefetch_tasks.get(chat_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _prefetch_autoplay() -> None:
+            try:
+                if (
+                    not await db.get_call(chat_id)
+                    or not await db.get_autoplay(chat_id)
+                    or len(queue.get_queue(chat_id)) > 1
+                    or self._consecutive_autoplay[chat_id] >= config.AUTOPLAY_MAX_CONSECUTIVE
+                ):
+                    return
+                candidate = await yt.search_related(
+                    video_id=current_media.id or "",
+                    title=current_media.title or "",
+                    channel_name=getattr(current_media, "channel_name", None),
+                    exclude_ids=set(self._history[chat_id]),
+                    exclude_titles=set(self._title_history[chat_id]),
+                    video=current_media.video,
+                )
+                if not candidate:
+                    return
+                if (
+                    not await db.get_call(chat_id)
+                    or not await db.get_autoplay(chat_id)
+                    or len(queue.get_queue(chat_id)) > 1
+                ):
+                    return
+                self._staged_autoplay[chat_id] = candidate
+                if not candidate.video and candidate.id:
+                    yt.schedule_background_cache(candidate.id)
+                logger.info(
+                    "Autoplay pre-staged in chat=%s: %r (%s)",
+                    chat_id,
+                    candidate.title,
+                    candidate.id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Autoplay prefetch error in %s: %s", chat_id, ex)
+
+        task = asyncio.create_task(_prefetch_autoplay())
+        self._autoplay_prefetch_tasks[chat_id] = task
+        task.add_done_callback(
+            lambda done_task, cid=chat_id: (
+                self._autoplay_prefetch_tasks.pop(cid, None)
+                if self._autoplay_prefetch_tasks.get(cid) is done_task
+                else None
+            )
+        )
+
     async def stop(self, chat_id: int) -> None:
         client = await db.get_assistant(chat_id)
         queued_items = queue.get_queue(chat_id)
         queue.clear(chat_id)
+        self.invalidate_autoplay(chat_id)
         self._consecutive_autoplay.pop(chat_id, None)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
@@ -216,9 +287,12 @@ class TgCall(PyTgCalls):
                 if media.user != "✨ Autoplay":
                     self._consecutive_autoplay[chat_id] = 0
                 await db.add_call(chat_id)
+                self.invalidate_autoplay(chat_id)
                 from violetmusic.plugins.misc import schedule_prefetch
 
                 schedule_prefetch(chat_id, lookahead=2)
+                if len(queue.get_queue(chat_id)) <= 1 and await db.get_autoplay(chat_id):
+                    self.schedule_autoplay_prefetch(chat_id, media)
                 logger.info(
                     "play_media chat=%s id=%s client_play=%.0fms total=%.0fms",
                     chat_id,
@@ -324,14 +398,25 @@ class TgCall(PyTgCalls):
         if not await self._has_human_listeners(chat_id):
             return False
 
-        next_track = await yt.search_related(
-            video_id=last_media.id or "",
-            title=last_media.title or "",
-            channel_name=getattr(last_media, "channel_name", None),
-            exclude_ids=set(self._history[chat_id]),
-            exclude_titles=set(self._title_history[chat_id]),
-            video=last_media.video,
-        )
+        staged = self._staged_autoplay.pop(chat_id, None)
+        next_track: Track | None = None
+        if staged and staged.id:
+            norm_staged = yt.normalize_title(staged.title or "")
+            if (
+                staged.id not in self._history[chat_id]
+                and (not norm_staged or norm_staged not in self._title_history[chat_id])
+            ):
+                next_track = staged
+
+        if not next_track:
+            next_track = await yt.search_related(
+                video_id=last_media.id or "",
+                title=last_media.title or "",
+                channel_name=getattr(last_media, "channel_name", None),
+                exclude_ids=set(self._history[chat_id]),
+                exclude_titles=set(self._title_history[chat_id]),
+                video=last_media.video,
+            )
         if not next_track:
             return False
 

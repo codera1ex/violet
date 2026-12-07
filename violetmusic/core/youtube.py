@@ -510,8 +510,10 @@ class YouTube:
                 if config.AUDIO_VIBE_ENHANCE:
                     filters.extend(
                         [
-                            "equalizer=f=95:width_type=o:width=1.2:g=1.8",
-                            "equalizer=f=9500:width_type=s:width=1.5:g=1.5",
+                            "equalizer=f=90:width_type=o:width=1.4:g=1.4",
+                            "equalizer=f=2800:width_type=o:width=1.6:g=1.2",
+                            "equalizer=f=9500:width_type=s:width=1.5:g=1.0",
+                            "acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140:makeup=1.5",
                         ]
                     )
                 if config.AUDIO_PEAK_PROTECT:
