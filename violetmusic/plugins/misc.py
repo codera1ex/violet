@@ -193,6 +193,8 @@ async def vc_watcher(sleep: int = 10, grace_period: int | None = None):
                 raise
             except Exception:
                 pass
+        active_ids = active | {cid for cid, q in queue.queues.items() if q}
+        utils.prune_chat_locks(active_chat_ids=active_ids)
 
 
 _bg_tasks_started = False

@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import re
 import socket
+import time
 from urllib.parse import urlparse
 
 from pyrogram import enums, errors, types
@@ -28,6 +29,7 @@ _SANS_TRANS = str.maketrans(
 class Utilities:
     def __init__(self):
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._chat_lock_last_used: dict[int, float] = {}
 
     @staticmethod
     def to_sans(text: str) -> str:
@@ -38,7 +40,46 @@ class Utilities:
         if lock is None:
             lock = asyncio.Lock()
             self._chat_locks[chat_id] = lock
+        self._chat_lock_last_used[chat_id] = time.monotonic()
         return lock
+
+    def prune_chat_locks(
+        self,
+        active_chat_ids: set[int] | None = None,
+        max_idle_seconds: float = 900.0,
+        max_locks: int = 512,
+    ) -> int:
+        now = time.monotonic()
+        active = active_chat_ids or set()
+        removed = 0
+
+        for cid in list(self._chat_locks):
+            if cid in active:
+                continue
+            lock = self._chat_locks[cid]
+            if lock.locked():
+                continue
+            last_used = self._chat_lock_last_used.get(cid, 0.0)
+            if (now - last_used) >= max_idle_seconds:
+                self._chat_locks.pop(cid, None)
+                self._chat_lock_last_used.pop(cid, None)
+                removed += 1
+
+        if len(self._chat_locks) > max_locks:
+            evictable = [
+                (self._chat_lock_last_used.get(cid, 0.0), cid)
+                for cid, lock in self._chat_locks.items()
+                if cid not in active and not lock.locked()
+            ]
+            evictable.sort()
+            for _, cid in evictable:
+                if len(self._chat_locks) <= max_locks:
+                    break
+                self._chat_locks.pop(cid, None)
+                self._chat_lock_last_used.pop(cid, None)
+                removed += 1
+
+        return removed
 
     def validate_external_url(self, url: str) -> bool:
         if not url or not isinstance(url, str):

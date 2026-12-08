@@ -177,6 +177,52 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             if orig_misc is not None:
                 sys.modules["violetmusic.plugins.misc"] = orig_misc
 
+    async def test_chat_lock_pruning_preserves_locked_and_active_locks(self):
+        import time
+        from violetmusic.helpers._utilities import Utilities
+
+        u = Utilities()
+        lock_active = u.get_chat_lock(-1001)
+        lock_locked = u.get_chat_lock(-1002)
+        lock_expired = u.get_chat_lock(-1003)
+        lock_recent = u.get_chat_lock(-1004)
+
+        self.assertIs(u.get_chat_lock(-1001), lock_active)
+
+        # Backdate active, locked, and expired locks beyond 900s
+        old_ts = time.monotonic() - 1200.0
+        u._chat_lock_last_used[-1001] = old_ts
+        u._chat_lock_last_used[-1002] = old_ts
+        u._chat_lock_last_used[-1003] = old_ts
+
+        await lock_locked.acquire()
+        try:
+            removed = u.prune_chat_locks(
+                active_chat_ids={-1001},
+                max_idle_seconds=900.0,
+                max_locks=512,
+            )
+            self.assertEqual(removed, 1)
+            self.assertIn(-1001, u._chat_locks)   # active chat preserved
+            self.assertIn(-1002, u._chat_locks)   # locked() preserved
+            self.assertNotIn(-1003, u._chat_locks)  # expired & unlocked evicted
+            self.assertIn(-1004, u._chat_locks)   # recent preserved
+            self.assertIs(u.get_chat_lock(-1002), lock_locked)
+        finally:
+            lock_locked.release()
+
+        # Overflow cap eviction keeps newest locks
+        u.get_chat_lock(-1005)
+        u._chat_lock_last_used[-1005] = time.monotonic() + 10.0
+        removed_overflow = u.prune_chat_locks(
+            active_chat_ids={-1001},
+            max_idle_seconds=900.0,
+            max_locks=2,
+        )
+        self.assertGreaterEqual(removed_overflow, 1)
+        self.assertIn(-1001, u._chat_locks)
+        self.assertIn(-1005, u._chat_locks)
+
 
 if __name__ == "__main__":
     unittest.main()
