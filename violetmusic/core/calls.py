@@ -59,6 +59,8 @@ class TgCall(PyTgCalls):
         self._tgcalls_pace_lock: asyncio.Lock | None = None
         self._tgcalls_pace_loop: asyncio.AbstractEventLoop | None = None
         self._last_tgcalls_play_ts: dict[int, float] = {}
+        self._stream_started_at: dict[int, float] = {}
+        self._stream_expected_sec: dict[int, int] = {}
         self.TG_CACHE_DL_TIMEOUT = 4.5
         self.TG_CACHE_PREFETCH_DL_TIMEOUT = 8.0
         self.AUTOPLAY_STAGE_B_SETTLE_SEC = 2.5
@@ -353,6 +355,8 @@ class TgCall(PyTgCalls):
     def schedule_autoplay_prefetch(
         self, chat_id: int, current_media: Media | Track
     ) -> None:
+        if not getattr(config, "PREFETCH_ENABLED", True):
+            return
         if not current_media or not current_media.id or not current_media.title:
             return
         self._record_history(chat_id, current_media.id, current_media.title)
@@ -485,6 +489,8 @@ class TgCall(PyTgCalls):
         self._consecutive_autoplay.pop(chat_id, None)
         self._skip_votes.pop(chat_id, None)
         self._assistant_vc_connected.discard(chat_id)
+        self._stream_started_at.pop(chat_id, None)
+        self._stream_expected_sec.pop(chat_id, None)
         self._release_playback_file(chat_id)
         self._chat_generation.pop(chat_id, None)
         vc_lock = self._vc_join_locks.get(chat_id)
@@ -760,21 +766,32 @@ class TgCall(PyTgCalls):
             return await self.play_next(chat_id, allow_autoplay=False)
 
         def _warn_if_slow_tgcalls_play(
-            src_label: str, was_active: bool, qual_name: str, elapsed_ms: float
+            src_label: str,
+            was_active: bool,
+            qual_name: str,
+            elapsed_ms: float,
+            lock_ms: float = 0.0,
+            pace_ms: float = 0.0,
         ) -> None:
             if elapsed_ms > 500.0:
                 diag = get_ffmpeg_diagnostics()
                 logger.warning(
-                    "Slow tgcalls_play detected chat=%s id=%s state=%s source=%s quality=%s elapsed=%.0fms bg_ffmpeg=%s bg_pid=%s bg_cpu=%s",
+                    "Slow tgcalls_play detected chat=%s id=%s state=%s source=%s quality=%s elapsed=%.0fms lock=%.0fms pace=%.0fms live_ffmpeg=%s live_cpu=%s bg_ffmpeg=%s bg_pid=%s bg_cpu=%s loop_lag=%sms cores=%s",
                     chat_id,
                     media.id,
                     "active_switch" if was_active else "cold_join",
                     src_label,
                     qual_name,
                     elapsed_ms,
+                    lock_ms,
+                    pace_ms,
+                    diag["live_ffmpeg"],
+                    diag["live_cpu_pct"],
                     diag["active_ffmpeg"],
                     diag["pid"],
                     diag["cpu_pct"],
+                    diag["loop_lag_ms"],
+                    diag["cpu_per_core"],
                 )
 
         quality_name = str(
@@ -795,10 +812,8 @@ class TgCall(PyTgCalls):
                 ff_parts.append(
                     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -probesize 131072 -analyzeduration 500000"
                 )
-            elif media.video:
-                ff_parts.append("-probesize 65536 -analyzeduration 250000")
             else:
-                ff_parts.append("-threads 1 -probesize 65536 -analyzeduration 250000")
+                ff_parts.append("-probesize 65536 -analyzeduration 250000")
             return types.MediaStream(
                 media_path=path,
                 audio_parameters=audio_quality,
@@ -821,12 +836,18 @@ class TgCall(PyTgCalls):
             stream = _build_stream(media.file_path, is_remote)
             prep_ms = (time.perf_counter() - t0) * 1000
             tgcalls_play_ms = 0.0
+            vc_lock_ms = 0.0
+            peer_resolve_ms = 0.0
+            pace_ms = 0.0
+            t_lock_req = time.perf_counter()
             async with self.get_vc_join_lock(chat_id):
+                vc_lock_ms = (time.perf_counter() - t_lock_req) * 1000
                 if self.get_generation(chat_id) != expected_gen:
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
                 was_connected = chat_id in self._assistant_vc_connected
                 if not was_connected and chat_id not in self._assistant_member_chats:
+                    t_peer = time.perf_counter()
                     try:
                         ub = await db.get_client(chat_id)
                         if ub and hasattr(ub, "resolve_peer"):
@@ -834,9 +855,12 @@ class TgCall(PyTgCalls):
                             self._assistant_member_chats.add(chat_id)
                     except Exception:
                         pass
+                    peer_resolve_ms = (time.perf_counter() - t_peer) * 1000
                 async with playback_transition():
                     if not (was_connected and seek_time > 0):
+                        t_pace = time.perf_counter()
                         await self._pace_tgcalls_play(client)
+                        pace_ms = (time.perf_counter() - t_pace) * 1000
                     t_tgcalls = time.perf_counter()
                     self._acquire_playback_file(chat_id, media.file_path)
                     try:
@@ -847,7 +871,12 @@ class TgCall(PyTgCalls):
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
                         _warn_if_slow_tgcalls_play(
-                            source_label, was_connected, effective_quality_name, tgcalls_play_ms
+                            source_label,
+                            was_connected,
+                            effective_quality_name,
+                            tgcalls_play_ms,
+                            vc_lock_ms,
+                            pace_ms,
                         )
                     except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
                         self._release_playback_file(chat_id)
@@ -874,7 +903,9 @@ class TgCall(PyTgCalls):
                             raise
                         media.file_path = local_path
                         source_label = "disk"
+                        t_pace2 = time.perf_counter()
                         await self._pace_tgcalls_play(client)
+                        pace_ms += (time.perf_counter() - t_pace2) * 1000
                         self._acquire_playback_file(chat_id, local_path)
                         t_tgcalls = time.perf_counter()
                         await client.play(
@@ -884,9 +915,16 @@ class TgCall(PyTgCalls):
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
                         _warn_if_slow_tgcalls_play(
-                            source_label, was_connected, effective_quality_name, tgcalls_play_ms
+                            source_label,
+                            was_connected,
+                            effective_quality_name,
+                            tgcalls_play_ms,
+                            vc_lock_ms,
+                            pace_ms,
                         )
             self._assistant_vc_connected.add(chat_id)
+            self._stream_started_at[chat_id] = time.monotonic()
+            self._stream_expected_sec[chat_id] = int(getattr(media, "duration_sec", 0) or 0)
             record_metric("vc_join_ms", tgcalls_play_ms)
             if cmd_start_ts is not None:
                 record_metric("cmd_to_audio_ms", (time.perf_counter() - cmd_start_ts) * 1000.0)
@@ -914,17 +952,24 @@ class TgCall(PyTgCalls):
                     else (Path(media.file_path).suffix.lstrip(".") or "file")
                 )
                 logger.info(
-                    "play_media chat=%s id=%s source=%s/%s quality=%s prep=%.0fms tgcalls_play=%.0fms total=%.0fms bg_ffmpeg=%s bg_pid=%s",
+                    "play_media chat=%s id=%s source=%s/%s quality=%s prep=%.0fms lock=%.0fms peer=%.0fms pace=%.0fms tgcalls_play=%.0fms total=%.0fms live_ffmpeg=%s live_cpu=%s bg_ffmpeg=%s bg_pid=%s bg_cpu=%s loop_lag=%sms",
                     chat_id,
                     media.id,
                     source_label,
                     ext_tag,
                     effective_quality_name,
                     prep_ms,
+                    vc_lock_ms,
+                    peer_resolve_ms,
+                    pace_ms,
                     tgcalls_play_ms,
                     total_ms,
+                    diag["live_ffmpeg"],
+                    diag["live_cpu_pct"],
                     diag["active_ffmpeg"],
                     diag["pid"],
+                    diag["cpu_pct"],
+                    diag["loop_lag_ms"],
                 )
 
                 _mood = yt.detect_mood(
@@ -1002,17 +1047,30 @@ class TgCall(PyTgCalls):
             )
             await self.play_next(chat_id, allow_autoplay=False)
         except exceptions.NoActiveGroupCall:
+            logger.warning("NoActiveGroupCall in chat=%s", chat_id)
             self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
+            logger.warning("NoAudioSourceFound in chat=%s path=%s", chat_id, media.file_path)
             await utils.safe_edit_message(message, _lang["error_no_audio"])
             await self.play_next(chat_id, allow_autoplay=False)
-        except (ConnectionError, ConnectionNotFound, TelegramServerError):
+        except (ConnectionError, ConnectionNotFound, TelegramServerError) as ntg_err:
+            logger.warning(
+                "NTgCalls transport error in chat=%s (%s): %s",
+                chat_id,
+                type(ntg_err).__name__,
+                sanitize_error(ntg_err),
+            )
             self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_tg_server"])
-        except RTMPStreamingUnsupported:
+        except RTMPStreamingUnsupported as rtmp_err:
+            logger.warning(
+                "NTgCalls RTMP error in chat=%s: %s",
+                chat_id,
+                sanitize_error(rtmp_err),
+            )
             self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_rtmp"])
@@ -1090,12 +1148,16 @@ class TgCall(PyTgCalls):
         staged_ok = False
         chosen: Track | None = None
         msg = None
+        tried_ids: set[str] = set()
+        if last_media.id:
+            tried_ids.add(last_media.id)
 
         if staged and staged.id:
             if (
                 staged.id not in self._history[chat_id]
                 and not yt.is_duplicate_title(staged.title or "", set(self._title_history[chat_id]))
             ):
+                tried_ids.add(staged.id)
                 msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
                 if not msg:
                     logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
@@ -1105,6 +1167,7 @@ class TgCall(PyTgCalls):
                     chosen = staged
                     staged_ok = True
                 else:
+                    self._record_history(chat_id, staged.id, staged.title)
                     logger.warning(
                         "Autoplay staged candidate failed to resolve in chat=%s: %s (%r); falling back to search",
                         chat_id,
@@ -1113,51 +1176,94 @@ class TgCall(PyTgCalls):
                     )
 
         if not staged_ok:
+            remaining_attempts = 5
+
+            async def _ensure_msg():
+                nonlocal msg
+                if not msg:
+                    msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
+                    if not msg:
+                        logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
+                return msg
+
+            async def _try_resolve_batch(cands: list[Track]) -> Track | None:
+                nonlocal remaining_attempts
+                for cand in cands:
+                    if remaining_attempts <= 0:
+                        break
+                    if not cand.id or cand.id in tried_ids:
+                        continue
+                    tried_ids.add(cand.id)
+                    remaining_attempts -= 1
+                    cand.file_path = await self.resolve_playable_path(cand)
+                    if cand.file_path:
+                        return cand
+                    self._record_history(chat_id, cand.id, cand.title)
+                    logger.warning(
+                        "Autoplay candidate failed to resolve in chat=%s: %s (%r)",
+                        chat_id,
+                        cand.id,
+                        cand.title,
+                    )
+                return None
+
             candidates = await yt.search_related_candidates(
                 video_id=last_media.id or "",
                 title=last_media.title or "",
                 channel_name=getattr(last_media, "channel_name", None),
-                exclude_ids=set(self._history[chat_id]),
+                exclude_ids=set(self._history[chat_id]) | tried_ids,
                 exclude_titles=set(self._title_history[chat_id]),
                 video=last_media.video,
-                max_candidates=3,
+                max_candidates=6,
             )
-            if not candidates:
-                logger.info(
-                    "Autoplay skipped in chat=%s: search_related found no candidate for %r (%s)",
-                    chat_id,
-                    last_media.title,
-                    last_media.id,
-                )
-                if msg:
-                    await utils.safe_edit_message(msg, "✨ Autoplay couldn't find a related track.")
-                return False
-
-            if not msg:
-                msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
-                if not msg:
-                    logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
+            if candidates:
+                if not await _ensure_msg():
                     return False
+                chosen = await _try_resolve_batch(candidates)
 
-            for cand in candidates:
-                cand.file_path = await self.resolve_playable_path(cand)
-                if cand.file_path:
-                    chosen = cand
-                    break
-                logger.warning(
-                    "Autoplay candidate failed to resolve in chat=%s: %s (%r)",
-                    chat_id,
-                    cand.id,
-                    cand.title,
+            if not chosen and remaining_attempts > 0 and (last_media.title or "").strip():
+                recovery_candidates = await yt.search_related_candidates(
+                    video_id="",
+                    title=last_media.title or "",
+                    channel_name=getattr(last_media, "channel_name", None),
+                    exclude_ids=set(self._history[chat_id]) | tried_ids,
+                    exclude_titles=set(self._title_history[chat_id]),
+                    video=last_media.video,
+                    max_candidates=min(4, remaining_attempts),
                 )
+                fresh_recovery = [
+                    c for c in recovery_candidates if c.id and c.id not in tried_ids
+                ]
+                if fresh_recovery:
+                    logger.info(
+                        "Autoplay retrying %d recovery candidate(s) in chat=%s after %d failure(s)",
+                        len(fresh_recovery),
+                        chat_id,
+                        len(candidates or ()),
+                    )
+                    if not await _ensure_msg():
+                        return False
+                    chosen = await _try_resolve_batch(fresh_recovery)
 
             if not chosen:
+                if not candidates:
+                    logger.info(
+                        "Autoplay skipped in chat=%s: search_related found no candidate for %r (%s)",
+                        chat_id,
+                        last_media.title,
+                        last_media.id,
+                    )
+                    if msg:
+                        await utils.safe_edit_message(msg, "✨ Autoplay couldn't find a related track.")
+                    return False
                 logger.warning(
-                    "Autoplay failed in chat=%s: all %d candidate(s) failed to resolve",
+                    "Autoplay failed in chat=%s: exhausted candidates (%d primary, budget_left=%d)",
                     chat_id,
                     len(candidates),
+                    remaining_attempts,
                 )
-                await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
+                if msg:
+                    await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
                 return False
 
         logger.info(
@@ -1289,11 +1395,32 @@ class TgCall(PyTgCalls):
         @client.on_update()
         async def update_handler(_, update: types.Update) -> None:
             if isinstance(update, types.StreamEnded):
-                logger.info(
-                    "StreamEnded received chat=%s stream_type=%s",
-                    update.chat_id,
-                    getattr(update, "stream_type", None),
+                started_at = self._stream_started_at.pop(update.chat_id, None)
+                expected_sec = self._stream_expected_sec.pop(update.chat_id, 0)
+                elapsed_sec = (
+                    max(0.0, time.monotonic() - started_at)
+                    if started_at is not None
+                    else None
                 )
+                if (
+                    elapsed_sec is not None
+                    and expected_sec >= 30
+                    and elapsed_sec < (expected_sec - 10)
+                ):
+                    logger.warning(
+                        "Premature StreamEnded chat=%s stream_type=%s elapsed=%.1fs expected=%ss",
+                        update.chat_id,
+                        getattr(update, "stream_type", None),
+                        elapsed_sec,
+                        expected_sec,
+                    )
+                else:
+                    logger.info(
+                        "StreamEnded received chat=%s stream_type=%s elapsed=%s",
+                        update.chat_id,
+                        getattr(update, "stream_type", None),
+                        f"{elapsed_sec:.1f}s" if elapsed_sec is not None else "n/a",
+                    )
                 if update.stream_type in (
                     types.StreamEnded.Type.AUDIO,
                     getattr(types.StreamEnded.Type, "VIDEO", types.StreamEnded.Type.AUDIO),
@@ -1308,26 +1435,33 @@ class TgCall(PyTgCalls):
                             sanitize_error(ex),
                         )
             elif isinstance(update, types.ChatUpdate):
-                if update.status in [
-                    types.ChatUpdate.Status.KICKED,
-                    types.ChatUpdate.Status.LEFT_GROUP,
-                ]:
+                status_enum = getattr(types.ChatUpdate, "Status", None)
+                kicked = getattr(status_enum, "KICKED", None)
+                left_group = getattr(status_enum, "LEFT_GROUP", None)
+                closed_vc = getattr(status_enum, "CLOSED_VOICE_CHAT", None)
+                muted_status = getattr(status_enum, "MUTED", None)
+                unmuted_status = getattr(status_enum, "UNMUTED", None)
+                if update.status is not None and update.status in (kicked, left_group):
                     self._assistant_member_chats.discard(update.chat_id)
-                if update.status in [
-                    types.ChatUpdate.Status.KICKED,
-                    types.ChatUpdate.Status.LEFT_GROUP,
-                    types.ChatUpdate.Status.CLOSED_VOICE_CHAT,
-                ]:
+                if update.status is not None and update.status in (kicked, left_group, closed_vc):
+                    logger.warning(
+                        "ChatUpdate ended VC chat=%s status=%s",
+                        update.chat_id,
+                        update.status,
+                    )
                     self._assistant_vc_connected.discard(update.chat_id)
                     async with utils.get_chat_lock(update.chat_id):
                         await self.stop(update.chat_id)
+                elif muted_status is not None and update.status == muted_status:
+                    self.handle_assistant_mute_state(update.chat_id, True)
+                elif unmuted_status is not None and update.status == unmuted_status:
+                    self.handle_assistant_mute_state(update.chat_id, False)
                 else:
-                    muted_status = getattr(types.ChatUpdate.Status, "MUTED", None)
-                    unmuted_status = getattr(types.ChatUpdate.Status, "UNMUTED", None)
-                    if muted_status is not None and update.status == muted_status:
-                        self.handle_assistant_mute_state(update.chat_id, True)
-                    elif unmuted_status is not None and update.status == unmuted_status:
-                        self.handle_assistant_mute_state(update.chat_id, False)
+                    logger.warning(
+                        "Unhandled ChatUpdate chat=%s status=%s",
+                        update.chat_id,
+                        getattr(update, "status", None),
+                    )
             else:
                 participant_cls = getattr(types, "UpdatedGroupCallParticipant", None)
                 if participant_cls is not None and isinstance(update, participant_cls):
@@ -1340,6 +1474,18 @@ class TgCall(PyTgCalls):
                             or getattr(participant, "muted_by_admin", False)
                         )
                         self.handle_assistant_mute_state(update.chat_id, is_muted)
+                else:
+                    details = {
+                        attr: getattr(update, attr)
+                        for attr in ("status", "error", "reason", "state", "stream_type")
+                        if hasattr(update, attr)
+                    }
+                    logger.warning(
+                        "Unhandled PyTgCalls update type=%s chat=%s details=%s",
+                        type(update).__name__,
+                        getattr(update, "chat_id", None),
+                        details,
+                    )
 
 
     @staticmethod

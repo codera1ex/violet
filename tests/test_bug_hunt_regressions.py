@@ -1230,11 +1230,14 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             diag = perf.get_ffmpeg_diagnostics()
             self.assertEqual(diag["pid"], os.getpid())
             self.assertGreaterEqual(diag["elapsed_s"], 0.0)
+            for k in ("live_ffmpeg", "live_pids", "live_cpu_pct", "loop_lag_ms", "cpu_per_core"):
+                self.assertIn(k, diag)
         finally:
             perf.set_active_ffmpeg_pid(None)
 
         src = inspect.getsource(calls_mod.TgCall.play_media)
-        self.assertIn("-threads 1 -probesize 65536 -analyzeduration 250000", src)
+        self.assertIn("-probesize 65536 -analyzeduration 250000", src)
+        self.assertNotIn("-threads 1", src)
         self.assertNotIn("-af ", src)
 
     async def test_autoplay_stage_b_settles_before_cold_download(self):
@@ -1264,6 +1267,233 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             await calls._autoplay_prefetch_tasks[chat_id]
 
         self.assertEqual(events, ["stage_a", "stage_b"])
+
+    async def test_prefetch_enabled_toggle_and_play_media_stage_timing_diagnostics(self):
+        import importlib
+        import sys
+        from config import Config
+
+        self.assertTrue(Config().PREFETCH_ENABLED)
+        orig_misc = sys.modules.get("violetmusic.plugins.misc")
+        if orig_misc is None or not hasattr(orig_misc, "_prefetch_tasks"):
+            sys.modules.pop("violetmusic.plugins.misc", None)
+            misc_plugin = importlib.import_module("violetmusic.plugins.misc")
+        else:
+            misc_plugin = orig_misc
+
+        try:
+            chat_id = -100777999004
+            await db.add_call(chat_id)
+            queue.clear(chat_id)
+            m4a_file = self.tmp_path / "stage_timing.m4a"
+            m4a_file.write_bytes(b"ftypM4A" + b"t" * 20480)
+            track = Track(id="stageTm0001", title="Stage Track", file_path=str(m4a_file), duration="2:00")
+            queue.add(chat_id, track)
+            queue.add(chat_id, Track(id="stageNext02", title="Next Queued"))
+
+            calls = TgCall()
+            with patch.object(config, "PREFETCH_ENABLED", False), \
+                 patch.object(calls, "schedule_autoplay_prefetch", wraps=calls.schedule_autoplay_prefetch):
+                calls.schedule_autoplay_prefetch(chat_id, track)
+                self.assertNotIn(chat_id, calls._autoplay_prefetch_tasks)
+                misc_plugin.schedule_prefetch(chat_id, lookahead=1)
+                self.assertNotIn(chat_id, misc_plugin._prefetch_tasks)
+
+            fake_client = SimpleNamespace(play=AsyncMock())
+            with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client), \
+                 patch("violetmusic.core.calls.logger.info") as mock_info:
+                await calls.play_media(chat_id, SimpleNamespace(id=909), track)
+
+            pm_logs = [str(call.args[0]) for call in mock_info.call_args_list if call.args and "play_media chat=" in str(call.args[0])]
+            self.assertEqual(len(pm_logs), 1)
+            for token in ("lock=%.0fms", "peer=%.0fms", "pace=%.0fms", "live_ffmpeg=%s", "bg_ffmpeg=%s", "loop_lag=%sms"):
+                self.assertIn(token, pm_logs[0])
+        finally:
+            if orig_misc is not None and sys.modules.get("violetmusic.plugins.misc") is not orig_misc:
+                sys.modules["violetmusic.plugins.misc"] = orig_misc
+
+    async def test_ytdlp_format_unavailable_triggers_broad_fallback_and_preserves_audio_priority(self):
+        from yt_dlp.utils import DownloadError
+        from violetmusic.core.youtube import YouTube
+
+        primary_fmt = YouTube._yt_format_selector(False, broad=False)
+        self.assertTrue(
+            primary_fmt.startswith(
+                "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio[acodec!*=iamf]/bestaudio/"
+            )
+        )
+        self.assertTrue(primary_fmt.endswith("/bestaudio*/best[acodec!*=iamf]/best"))
+
+        yt_inst = YouTube()
+        video_id = "fmtFallb001"
+        fallback_media = self.tmp_path / f"{video_id}.m4a"
+        fallback_media.write_bytes(b"ftypM4A" + b"a" * 20480)
+        seen_opts: list[dict] = []
+
+        class _FakeYDL:
+            def __init__(self, opts):
+                self._opts = opts
+                seen_opts.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                if len(seen_opts) == 1:
+                    raise DownloadError(
+                        "ERROR: [youtube] fmtFallb001: Requested format is not available."
+                    )
+                if not download:
+                    return {
+                        "url": "https://cdn.example/stream.m4a",
+                        "title": "Fallback Song",
+                        "duration": 180,
+                        "channel": "Artist",
+                    }
+                return {
+                    "title": "Fallback Song",
+                    "channel": "Artist",
+                    "duration": 180,
+                    "ext": "m4a",
+                    "acodec": "mp4a.40.2",
+                }
+
+            def prepare_filename(self, info):
+                return str(fallback_media)
+
+        with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _FakeYDL(opts)), \
+             patch.object(yt_inst, "get_cookies", return_value=None), \
+             patch.object(yt_inst, "_extract_audio", new_callable=AsyncMock, return_value=str(fallback_media)), \
+             patch("violetmusic.helpers._media_cache.put_cached_audio", new_callable=AsyncMock), \
+             patch("violetmusic.core.youtube.logger.warning") as mock_warn:
+            out_path = await yt_inst._download_impl(video_id, video=False)
+
+        self.assertEqual(out_path, str(fallback_media))
+        self.assertEqual(len(seen_opts), 2)
+        self.assertNotIn("dash", seen_opts[1]["extractor_args"]["youtube"]["skip"])
+        self.assertTrue(
+            any("format unavailable" in str(c.args[0]) for c in mock_warn.call_args_list if c.args)
+        )
+
+        # Also verify get_stream_url retries once on format unavailability
+        seen_opts.clear()
+        yt_inst._stream_url_cache.clear()
+        with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _FakeYDL(opts)), \
+             patch.object(yt_inst, "get_cookies", return_value=None):
+            stream_url = await yt_inst.get_stream_url("fmtFallb002")
+
+        self.assertEqual(stream_url, "https://cdn.example/stream.m4a")
+        self.assertEqual(len(seen_opts), 2)
+
+    async def test_autoplay_recovery_searches_fallback_and_remains_bounded(self):
+        chat_id = -100777999005
+        queue.clear(chat_id)
+        calls = TgCall()
+        last_media = Track(id="seedTrack01", title="Seed Song", duration_sec=200, video=False)
+        status_msg = SimpleNamespace(id=505)
+
+        bad_cands = [
+            Track(id="badCand0001", title="Bad 1", duration_sec=180),
+            Track(id="badCand0002", title="Bad 2", duration_sec=180),
+            Track(id="badCand0003", title="Bad 3", duration_sec=180),
+        ]
+        good_cand = Track(id="goodCand004", title="Good Recovery Song", duration_sec=210)
+        good_path = str(self.tmp_path / "goodCand004.m4a")
+
+        async def _fake_resolve_recovery(cand, **kwargs):
+            return good_path if cand.id == "goodCand004" else None
+
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
+             patch(
+                 "violetmusic.core.calls.yt.search_related_candidates",
+                 new_callable=AsyncMock,
+                 side_effect=[bad_cands, [good_cand]],
+             ) as mock_search, \
+             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve_recovery), \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            ok = await calls._try_autoplay(chat_id, last_media)
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_search.await_count, 2)
+        self.assertEqual(mock_play.await_count, 1)
+        self.assertEqual(mock_play.await_args.args[2].id, "goodCand004")
+        for b in bad_cands:
+            self.assertIn(b.id, calls._history[chat_id])
+
+        # Verify bounded termination when all primary + recovery candidates fail
+        chat_id_fail = -100777999006
+        queue.clear(chat_id_fail)
+        bad_primary = [Track(id=f"failP0000{i}", title=f"Fail P {i}") for i in range(6)]
+        bad_recovery = [Track(id=f"failR0000{i}", title=f"Fail R {i}") for i in range(4)]
+
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
+             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock) as mock_edit, \
+             patch(
+                 "violetmusic.core.calls.yt.search_related_candidates",
+                 new_callable=AsyncMock,
+                 side_effect=[bad_primary, bad_recovery],
+             ), \
+             patch.object(calls, "resolve_playable_path", new_callable=AsyncMock, return_value=None) as mock_res:
+            ok_fail = await calls._try_autoplay(chat_id_fail, last_media)
+
+        self.assertFalse(ok_fail)
+        self.assertLessEqual(mock_res.await_count, 5)
+        self.assertTrue(mock_edit.await_count >= 1)
+
+    async def test_pytgcalls_decorators_log_premature_stream_end_and_unhandled_updates(self):
+        import time
+        from pytgcalls import types
+
+        handlers = []
+
+        class _FakeClient:
+            def on_update(self):
+                def _reg(fn):
+                    handlers.append(fn)
+                    return fn
+                return _reg
+
+        calls = TgCall()
+        await calls.decorators(_FakeClient())
+        self.assertEqual(len(handlers), 1)
+        update_handler = handlers[0]
+
+        chat_id = -100777999007
+        calls._stream_started_at[chat_id] = time.monotonic() - 12.0
+        calls._stream_expected_sec[chat_id] = 180
+
+        class _PrematureEnded(types.StreamEnded):
+            def __init__(self, cid):
+                self.chat_id = cid
+                self.stream_type = types.StreamEnded.Type.AUDIO
+
+        class _WeirdChatUpdate(types.ChatUpdate):
+            def __init__(self, cid):
+                self.chat_id = cid
+                self.status = "UNEXPECTED_STATUS"
+
+        class _TransportErrorUpdate(types.Update):
+            def __init__(self, cid):
+                self.chat_id = cid
+                self.status = "DISCONNECTED"
+                self.error = "ICE_FAILED"
+
+        with patch.object(calls, "play_next", new_callable=AsyncMock) as mock_next, \
+             patch("violetmusic.core.calls.logger.warning") as mock_warn:
+            await update_handler(None, _PrematureEnded(chat_id))
+            await update_handler(None, _WeirdChatUpdate(chat_id))
+            await update_handler(None, _TransportErrorUpdate(chat_id))
+
+        self.assertEqual(mock_next.await_count, 1)
+        warn_msgs = [str(c.args[0]) for c in mock_warn.call_args_list if c.args]
+        self.assertTrue(any("Premature StreamEnded" in m for m in warn_msgs))
+        self.assertTrue(any("Unhandled ChatUpdate" in m for m in warn_msgs))
+        self.assertTrue(any("Unhandled PyTgCalls update" in m for m in warn_msgs))
 
 
 if __name__ == "__main__":

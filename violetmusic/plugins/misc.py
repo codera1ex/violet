@@ -61,6 +61,8 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 1) -> None:
 
 
 def schedule_prefetch(chat_id: int, lookahead: int = 1) -> None:
+    if not getattr(config, "PREFETCH_ENABLED", True):
+        return
     if len(queue.get_queue(chat_id)) <= 1:
         return
     task = _prefetch_tasks.get(chat_id)

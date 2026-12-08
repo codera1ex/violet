@@ -297,25 +297,54 @@ def set_active_ffmpeg_pid(pid: int | None) -> None:
         _active_ffmpeg_proc["started_at"] = time.monotonic()
 
 
-def get_ffmpeg_diagnostics() -> dict[str, int | float | None]:
+def get_ffmpeg_diagnostics() -> dict[str, object]:
     pid = _active_ffmpeg_proc.get("pid")
     started = float(_active_ffmpeg_proc.get("started_at") or 0.0)
-    cpu_pct: float | None = None
-    if isinstance(pid, int) and pid > 0:
-        try:
-            import psutil
+    bg_cpu_pct: float | None = None
+    live_pids: list[int] = []
+    live_cpu_sum = 0.0
+    cpu_per_core: list[float] | None = None
+    try:
+        import os
+        import psutil
 
-            proc = psutil.Process(pid)
-            if proc.is_running():
-                cpu_pct = round(proc.cpu_percent(interval=None), 1)
+        bg_pid = pid if isinstance(pid, int) and pid > 0 else None
+        if bg_pid is not None:
+            try:
+                proc = psutil.Process(bg_pid)
+                if proc.is_running():
+                    bg_cpu_pct = round(proc.cpu_percent(interval=None), 1)
+            except Exception:
+                bg_cpu_pct = None
+        try:
+            me = psutil.Process(os.getpid())
+            for child in me.children(recursive=True):
+                try:
+                    name = (child.name() or "").lower()
+                    if "ffmpeg" in name and child.pid != bg_pid and child.is_running():
+                        live_pids.append(int(child.pid))
+                        live_cpu_sum += float(child.cpu_percent(interval=None) or 0.0)
+                except Exception:
+                    continue
         except Exception:
-            cpu_pct = None
+            pass
+        try:
+            cpu_per_core = [round(float(c), 1) for c in psutil.cpu_percent(interval=None, percpu=True)]
+        except Exception:
+            cpu_per_core = None
+    except Exception:
+        pass
     elapsed_s = round(max(0.0, time.monotonic() - started), 2) if pid and started else 0.0
     return {
         "active_ffmpeg": int(_counters.get("active_ffmpeg", 0)),
         "pid": pid if isinstance(pid, int) else None,
-        "cpu_pct": cpu_pct,
+        "cpu_pct": bg_cpu_pct,
         "elapsed_s": elapsed_s,
+        "live_ffmpeg": len(live_pids),
+        "live_pids": live_pids[:8],
+        "live_cpu_pct": round(live_cpu_sum, 1),
+        "loop_lag_ms": round(float(_loop_stats.get("current_lag_ms", 0.0)), 1),
+        "cpu_per_core": cpu_per_core,
     }
 
 

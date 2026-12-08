@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import yt_dlp
+from yt_dlp.utils import DownloadError, ExtractorError
 import random
 import asyncio
 import aiohttp
@@ -791,6 +792,46 @@ class YouTube:
         }
 
     @staticmethod
+    def _yt_fallback_extractor_args(cookie: str | None) -> dict:
+        yt_clients = (
+            ["tv", "web_safari", "web", "default"]
+            if cookie
+            else ["tv", "web_safari", "android_vr", "default"]
+        )
+        return {
+            "youtube": {
+                "player_client": yt_clients,
+                "skip": ["translated_subs"],
+            }
+        }
+
+    @staticmethod
+    def _yt_format_selector(video: bool, broad: bool = False) -> str:
+        if video:
+            if broad:
+                return "(bestvideo[height<=?720]+bestaudio)/best[height<=?720]/best[acodec!*=iamf]/best"
+            return "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]/best"
+        if broad:
+            return "bestaudio[acodec!*=iamf]/bestaudio/bestaudio*/best[acodec!*=iamf]/best"
+        return "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio[acodec!*=iamf]/bestaudio/bestaudio*/best[acodec!*=iamf]/best"
+
+    @staticmethod
+    def _is_format_unavailable_error(err: BaseException) -> bool:
+        msg = str(err).lower()
+        return (
+            "requested format is not available" in msg
+            or "no video formats found" in msg
+            or ("format" in msg and "not available" in msg)
+        )
+
+    def _build_fallback_ydl_opts(self, ydl_opts: dict, *, video: bool, cookie: str | None) -> dict:
+        return {
+            **ydl_opts,
+            "format": self._yt_format_selector(video, broad=True),
+            "extractor_args": self._yt_fallback_extractor_args(cookie),
+        }
+
+    @staticmethod
     def get_eq_profile(title: str = "", artist: str = "") -> tuple[str, list[str]]:
         mood = YouTube.detect_mood(f"{title} {artist}".strip())
         spotify_pure_chain = (
@@ -1051,28 +1092,47 @@ class YouTube:
             "nocheckcertificate": True,
             "cookiefile": cookie,
             "extractor_args": self._yt_extractor_args(cookie),
-            "format": (
-                "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]"
-                if video
-                else "bestaudio[ext=webm][acodec=opus]/bestaudio[ext=m4a]/bestaudio[acodec!*=iamf]/bestaudio"
-            ),
+            "format": self._yt_format_selector(video),
         }
         if config.YTDLP_PROXY_URL:
             opts["proxy"] = config.YTDLP_PROXY_URL
 
         def _extract():
+            def _parse_stream_info(active_ydl):
+                info = active_ydl.extract_info(url, download=False)
+                if info:
+                    s_url = info.get("url")
+                    if s_url and s_url.startswith(("http://", "https://")):
+                        return (
+                            s_url,
+                            info.get("title") or "",
+                            str(info.get("duration") or ""),
+                            info.get("channel") or info.get("uploader") or "",
+                        )
+                return None
+
             with yt_dlp.YoutubeDL(opts) as ydl:
                 try:
-                    info = ydl.extract_info(url, download=False)
-                    if info:
-                        s_url = info.get("url")
-                        if s_url and s_url.startswith(("http://", "https://")):
-                            return (
-                                s_url,
-                                info.get("title") or "",
-                                str(info.get("duration") or ""),
-                                info.get("channel") or info.get("uploader") or "",
+                    return _parse_stream_info(ydl)
+                except (DownloadError, ExtractorError) as dl_err:
+                    if not self._is_format_unavailable_error(dl_err):
+                        return None
+                    logger.warning(
+                        "yt-dlp stream format unavailable for %s (%s); retrying fallback",
+                        video_id,
+                        sanitize_error(dl_err),
+                    )
+                    fallback_opts = self._build_fallback_ydl_opts(opts, video=video, cookie=cookie)
+                    with yt_dlp.YoutubeDL(fallback_opts) as fallback_ydl:
+                        try:
+                            return _parse_stream_info(fallback_ydl)
+                        except Exception as fb_err:
+                            logger.warning(
+                                "yt-dlp stream fallback failed for %s: %s",
+                                video_id,
+                                sanitize_error(fb_err),
                             )
+                            return None
                 except Exception:
                     return None
             return None
@@ -1618,19 +1678,40 @@ class YouTube:
             if video:
                 ydl_opts = {
                     **base_opts,
-                    "format": "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)",
+                    "format": self._yt_format_selector(True),
                     "merge_output_format": "mp4",
+                    "extractor_args": self._yt_extractor_args(cookie),
                 }
             else:
                 ydl_opts = {
                     **base_opts,
-                    "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio[acodec!*=iamf]/bestaudio",
+                    "format": self._yt_format_selector(False),
                     "extractor_args": self._yt_extractor_args(cookie),
                 }
 
             extracted_meta: dict = {"title": title, "artist": artist, "duration": duration}
 
             def _download():
+                def _consume_info(active_ydl, info) -> str | None:
+                    if not info:
+                        return None
+                    if not extracted_meta["title"]:
+                        extracted_meta["title"] = info.get("title") or ""
+                    if not extracted_meta["artist"]:
+                        extracted_meta["artist"] = (
+                            info.get("channel") or info.get("uploader") or ""
+                        )
+                    if not extracted_meta["duration"] and info.get("duration"):
+                        extracted_meta["duration"] = int(info.get("duration") or 0)
+                    if info.get("ext") and not metrics["ext"]:
+                        metrics["ext"] = info["ext"]
+                    if info.get("acodec") and not metrics["acodec"]:
+                        metrics["acodec"] = info["acodec"]
+                    prepared = active_ydl.prepare_filename(info)
+                    if prepared and Path(prepared).exists():
+                        return prepared
+                    return None
+
                 t_ydl_start = time.perf_counter()
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     t_hook_init = time.perf_counter()
@@ -1638,23 +1719,41 @@ class YouTube:
                     metrics["ydl_init_ms"] = (t_hook_init - t_ydl_start) * 1000.0
                     try:
                         info = ydl.extract_info(url, download=True)
-                        if info:
-                            if not extracted_meta["title"]:
-                                extracted_meta["title"] = info.get("title") or ""
-                            if not extracted_meta["artist"]:
-                                extracted_meta["artist"] = (
-                                    info.get("channel") or info.get("uploader") or ""
-                                )
-                            if not extracted_meta["duration"] and info.get("duration"):
-                                extracted_meta["duration"] = int(info.get("duration") or 0)
-                            if info.get("ext") and not metrics["ext"]:
-                                metrics["ext"] = info["ext"]
-                            if info.get("acodec") and not metrics["acodec"]:
-                                metrics["acodec"] = info["acodec"]
-                            prepared = ydl.prepare_filename(info)
-                            if prepared and Path(prepared).exists():
-                                return prepared
-                    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError):
+                        consumed = _consume_info(ydl, info)
+                        if consumed:
+                            return consumed
+                    except (DownloadError, ExtractorError) as dl_err:
+                        if self._is_format_unavailable_error(dl_err):
+                            logger.warning(
+                                "yt-dlp format unavailable for %s (%s); retrying with fallback format",
+                                video_id,
+                                sanitize_error(dl_err),
+                            )
+                            fallback_opts = self._build_fallback_ydl_opts(
+                                ydl_opts, video=video, cookie=cookie
+                            )
+                            with yt_dlp.YoutubeDL(fallback_opts) as fallback_ydl:
+                                try:
+                                    info = fallback_ydl.extract_info(url, download=True)
+                                    consumed = _consume_info(fallback_ydl, info)
+                                    if consumed:
+                                        return consumed
+                                except (DownloadError, ExtractorError) as fb_err:
+                                    logger.warning(
+                                        "yt-dlp fallback download failed for %s: %s",
+                                        video_id,
+                                        sanitize_error(fb_err),
+                                    )
+                                    return None
+                                except Exception as fb_ex:
+                                    logger.warning("Download fallback failed: %s", sanitize_error(fb_ex))
+                                    return None
+                        else:
+                            logger.warning(
+                                "yt-dlp download failed for %s: %s",
+                                video_id,
+                                sanitize_error(dl_err),
+                            )
                         return None
                     except Exception as ex:
                         logger.warning("Download failed: %s", sanitize_error(ex))
