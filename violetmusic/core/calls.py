@@ -678,14 +678,14 @@ class TgCall(PyTgCalls):
             await utils.safe_edit_message(
                 message, _lang["error_no_file"].format(config.SUPPORT_CHAT)
             )
-            await self.play_next(chat_id)
+            await self.play_next(chat_id, allow_autoplay=False)
         except exceptions.NoActiveGroupCall:
             self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
             await utils.safe_edit_message(message, _lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
             await utils.safe_edit_message(message, _lang["error_no_audio"])
-            await self.play_next(chat_id)
+            await self.play_next(chat_id, allow_autoplay=False)
         except (ConnectionError, ConnectionNotFound, TelegramServerError):
             self._assistant_vc_connected.discard(chat_id)
             await self.stop(chat_id)
@@ -696,7 +696,7 @@ class TgCall(PyTgCalls):
             await utils.safe_edit_message(message, _lang["error_rtmp"])
         except Exception as ex:
             logger.warning("Playback failed in %s: %s", chat_id, sanitize_error(ex))
-            await self.play_next(chat_id)
+            await self.play_next(chat_id, allow_autoplay=False)
 
 
     async def replay(self, chat_id: int) -> None:
@@ -746,16 +746,33 @@ class TgCall(PyTgCalls):
             return False
 
         staged = self._staged_autoplay.pop(chat_id, None)
-        candidates: list[Track] = []
+        staged_ok = False
+        chosen: Track | None = None
+        msg = None
+
         if staged and staged.id:
             norm_staged = yt.normalize_title(staged.title or "")
             if (
                 staged.id not in self._history[chat_id]
                 and (not norm_staged or norm_staged not in self._title_history[chat_id])
             ):
-                candidates.append(staged)
+                msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
+                if not msg:
+                    logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
+                    return False
+                staged.file_path = await self.resolve_playable_path(staged)
+                if staged.file_path:
+                    chosen = staged
+                    staged_ok = True
+                else:
+                    logger.warning(
+                        "Autoplay staged candidate failed to resolve in chat=%s: %s (%r); falling back to search",
+                        chat_id,
+                        staged.id,
+                        staged.title,
+                    )
 
-        if not candidates:
+        if not staged_ok:
             candidates = await yt.search_related_candidates(
                 video_id=last_media.id or "",
                 title=last_media.title or "",
@@ -765,41 +782,43 @@ class TgCall(PyTgCalls):
                 video=last_media.video,
                 max_candidates=3,
             )
-        if not candidates:
-            logger.info(
-                "Autoplay skipped in chat=%s: search_related found no candidate for %r (%s)",
-                chat_id,
-                last_media.title,
-                last_media.id,
-            )
-            return False
+            if not candidates:
+                logger.info(
+                    "Autoplay skipped in chat=%s: search_related found no candidate for %r (%s)",
+                    chat_id,
+                    last_media.title,
+                    last_media.id,
+                )
+                if msg:
+                    await utils.safe_edit_message(msg, "✨ Autoplay couldn't find a related track.")
+                return False
 
-        msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
-        if not msg:
-            logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
-            return False
+            if not msg:
+                msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
+                if not msg:
+                    logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
+                    return False
 
-        chosen: Track | None = None
-        for cand in candidates:
-            cand.file_path = await self.resolve_playable_path(cand)
-            if cand.file_path:
-                chosen = cand
-                break
-            logger.warning(
-                "Autoplay candidate failed to resolve in chat=%s: %s (%r)",
-                chat_id,
-                cand.id,
-                cand.title,
-            )
+            for cand in candidates:
+                cand.file_path = await self.resolve_playable_path(cand)
+                if cand.file_path:
+                    chosen = cand
+                    break
+                logger.warning(
+                    "Autoplay candidate failed to resolve in chat=%s: %s (%r)",
+                    chat_id,
+                    cand.id,
+                    cand.title,
+                )
 
-        if not chosen:
-            logger.warning(
-                "Autoplay failed in chat=%s: all %d candidate(s) failed to resolve",
-                chat_id,
-                len(candidates),
-            )
-            await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
-            return False
+            if not chosen:
+                logger.warning(
+                    "Autoplay failed in chat=%s: all %d candidate(s) failed to resolve",
+                    chat_id,
+                    len(candidates),
+                )
+                await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
+                return False
 
         logger.info(
             "Autoplay candidate resolved chat=%s id=%s title=%r (from %r)",

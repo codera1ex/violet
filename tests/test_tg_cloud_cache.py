@@ -58,8 +58,16 @@ def _install_missing_third_party_stubs() -> None:
     sys.modules["pytgcalls"].exceptions = sys.modules["pytgcalls.exceptions"]
     sys.modules["pytgcalls"].types = sys.modules["pytgcalls.types"]
     sys.modules["pytgcalls.exceptions"].NoActiveGroupCall = type("NoActiveGroupCall", (Exception,), {})
+    sys.modules["pytgcalls.exceptions"].NoAudioSourceFound = type("NoAudioSourceFound", (Exception,), {})
     sys.modules["pytgcalls.pytgcalls_session"].PyTgCallsSession = MagicMock
-    sys.modules["pytgcalls.types"].MediaStream = MagicMock
+    sys.modules["pytgcalls.types"].MediaStream = type(
+        "MediaStream",
+        (),
+        {
+            "__init__": lambda self, *a, **kw: None,
+            "Flags": SimpleNamespace(REQUIRED="REQUIRED", AUTO_DETECT="AUTO_DETECT", IGNORE="IGNORE"),
+        },
+    )
     sys.modules["pytgcalls.types"].AudioQuality = SimpleNamespace(HIGH="HIGH")
     sys.modules["pytgcalls.types"].VideoQuality = SimpleNamespace(HD_720p="HD_720p")
     sys.modules["pytgcalls.types"].GroupCallConfig = MagicMock
@@ -87,6 +95,9 @@ def _install_missing_third_party_stubs() -> None:
     sys.modules["pyrogram.enums"].ParseMode = SimpleNamespace(HTML="HTML")
     sys.modules["pyrogram.errors"].FloodWait = _DummyFloodWait
     sys.modules["pyrogram.errors"].ChatAdminRequired = type("ChatAdminRequired", (Exception,), {})
+    sys.modules["pyrogram.errors"].ChannelPrivate = type("ChannelPrivate", (Exception,), {})
+    sys.modules["pyrogram.errors"].MessageNotModified = type("MessageNotModified", (Exception,), {})
+    sys.modules["pyrogram.errors"].UserAlreadyParticipant = type("UserAlreadyParticipant", (Exception,), {})
     sys.modules["pyrogram.errors"].UserNotParticipant = type("UserNotParticipant", (Exception,), {})
     sys.modules["pyrogram.errors.exceptions.bad_request_400"].UserNotParticipant = sys.modules["pyrogram.errors"].UserNotParticipant
     sys.modules["pyrogram.filters"].command = lambda *a, **kw: MagicMock()

@@ -1,0 +1,118 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import tests.test_tg_cloud_cache  # noqa: F401
+import tests.test_priority_and_dedicate  # noqa: F401
+
+from pyrogram import enums
+from pytgcalls import exceptions as pytg_exceptions
+from violetmusic import config, db, queue
+from violetmusic.core.calls import TgCall
+from violetmusic.core.youtube import YouTube
+from violetmusic.helpers import Track
+from violetmusic.plugins.dedicate import _ensure_assistant_in_chat
+
+
+class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmpdir.name)
+        self.orig_sqlite = config.SQLITE_PATH
+        config.SQLITE_PATH = str(self.tmp_path / "test_regress.db")
+        if db._conn is not None:
+            db._close_sync()
+        db._db_path = Path(config.SQLITE_PATH)
+        db._connect_sync()
+
+    async def asyncTearDown(self):
+        if db._conn is not None:
+            db._close_sync()
+        config.SQLITE_PATH = self.orig_sqlite
+        self.tmpdir.cleanup()
+
+    async def test_youtube_url_validation_attributes_initialized(self):
+        yt_inst = YouTube()
+        self.assertTrue(yt_inst.valid("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertFalse(yt_inst.invalid("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(yt_inst.invalid("https://www.youtube.com/channel/UC123"))
+
+    async def test_try_autoplay_falls_back_when_staged_candidate_fails(self):
+        chat_id = -100555666777
+        calls = TgCall()
+        last_media = Track(id="lastVid0001", title="Last Song", duration_sec=180, video=False)
+        bad_staged = Track(id="badStaged01", title="Stale Staged", duration_sec=180, video=False)
+        good_fallback = Track(id="goodFall001", title="Fallback Song", duration_sec=200, video=False)
+        calls._staged_autoplay[chat_id] = bad_staged
+
+        fake_msg = SimpleNamespace(id=321)
+
+        async def _fake_resolve(track, **kwargs):
+            if track.id == "badStaged01":
+                return None
+            return str(self.tmp_path / "fallback.opus")
+
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.yt.search_related_candidates", new_callable=AsyncMock, return_value=[good_fallback]) as mock_search, \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=fake_msg), \
+             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve), \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            ok = await calls._try_autoplay(chat_id, last_media)
+
+        self.assertTrue(ok)
+        mock_search.assert_awaited_once()
+        mock_play.assert_awaited_once()
+        self.assertEqual(mock_play.call_args.args[2].id, "goodFall001")
+
+    async def test_play_media_error_disables_autoplay_recursion(self):
+        chat_id = -100888999000
+        calls = TgCall()
+        media = Track(
+            id="brokenVid01",
+            title="Broken Track",
+            duration_sec=120,
+            file_path=str(self.tmp_path / "broken.opus"),
+            video=False,
+        )
+        msg = SimpleNamespace(id=111)
+        fake_client = SimpleNamespace(
+            play=AsyncMock(side_effect=pytg_exceptions.NoActiveGroupCall() if hasattr(pytg_exceptions, "NoActiveGroupCall") else RuntimeError("no"))
+        )
+        # Specifically test FileNotFoundError / general Exception -> play_next(chat_id, allow_autoplay=False)
+        fake_client_err = SimpleNamespace(play=AsyncMock(side_effect=FileNotFoundError("missing")))
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client_err), \
+             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock), \
+             patch.object(calls, "play_next", new_callable=AsyncMock) as mock_next:
+            await calls.play_media(chat_id, msg, media)
+
+        mock_next.assert_awaited_once()
+        self.assertEqual(mock_next.call_args.kwargs.get("allow_autoplay"), False)
+
+    async def test_dedicate_ensure_assistant_surfaces_join_error(self):
+        chat_id = -100333444555
+        m = SimpleNamespace(
+            chat=SimpleNamespace(id=chat_id, username=None),
+            lang={"play_banned": "banned", "admin_required": "need admin"},
+            reply_text=AsyncMock(),
+        )
+        fake_client = SimpleNamespace(
+            id=999,
+            mention="@ub",
+            username="ub",
+            join_chat=AsyncMock(side_effect=RuntimeError("INVITE_HASH_INVALID")),
+            resolve_peer=AsyncMock(),
+        )
+        with patch("violetmusic.plugins.dedicate.db.get_client", new_callable=AsyncMock, return_value=fake_client), \
+             patch("violetmusic.plugins.dedicate.app.get_chat_member", new_callable=AsyncMock, side_effect=RuntimeError("UserNotParticipant"), create=True), \
+             patch("violetmusic.plugins.dedicate.app.get_chat", new_callable=AsyncMock, return_value=SimpleNamespace(invite_link="https://t.me/+abc"), create=True):
+            ok = await _ensure_assistant_in_chat(m)
+
+        self.assertFalse(ok)
+        m.reply_text.assert_awaited_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

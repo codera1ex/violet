@@ -71,8 +71,14 @@ async def _ensure_assistant_in_chat(m: types.Message) -> bool:
                 invite_link = await app.export_chat_invite_link(chat_id)
             await client.join_chat(invite_link)
             await client.resolve_peer(chat_id)
-        except Exception:
-            pass
+        except errors.UserAlreadyParticipant:
+            return True
+        except Exception as join_err:
+            logger.warning("Dedicate assistant join failed in chat=%s: %s", chat_id, join_err)
+            await m.reply_text(
+                m.lang.get("admin_required", "❌ Assistant could not join this chat.")
+            )
+            return False
     return True
 
 

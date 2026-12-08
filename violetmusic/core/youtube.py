@@ -59,6 +59,22 @@ class YouTube:
         self._upload_states: dict[str, tuple[str, float]] = {}
         self._assistant_neg_cache: dict[str, float] = {}
         self._deno_logged = False
+        self.regex = re.compile(
+            r"(https?://)?(www\.|m\.|music\.)?"
+            r"(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)"
+            r"([A-Za-z0-9_-]{11}|PL[A-Za-z0-9_-]+)([&?][^\s]*)?"
+        )
+        self.iregex = re.compile(
+            r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)"
+            r"(?!/(watch\?v=[A-Za-z0-9_-]{11}|shorts/[A-Za-z0-9_-]{11}"
+            r"|playlist\?list=PL[A-Za-z0-9_-]+|[A-Za-z0-9_-]{11}))\S*"
+        )
+        if config.API_URL and config.VIDEO_API_URL and config.API_KEY:
+            self.api = ExternalMediaApi(
+                config.API_URL,
+                config.API_KEY,
+                config.VIDEO_API_URL,
+            )
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
         self._search_cache = self._metadata_cache
@@ -151,22 +167,6 @@ class YouTube:
         ):
             return "hindi_indic"
         return "english_other"
-        self.regex = re.compile(
-            r"(https?://)?(www\.|m\.|music\.)?"
-            r"(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)"
-            r"([A-Za-z0-9_-]{11}|PL[A-Za-z0-9_-]+)([&?][^\s]*)?"
-        )
-        self.iregex = re.compile(
-            r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)"
-            r"(?!/(watch\?v=[A-Za-z0-9_-]{11}|shorts/[A-Za-z0-9_-]{11}"
-            r"|playlist\?list=PL[A-Za-z0-9_-]+|[A-Za-z0-9_-]{11}))\S*"
-        )
-        if config.API_URL and config.VIDEO_API_URL and config.API_KEY:
-            self.api = ExternalMediaApi(
-                config.API_URL,
-                config.API_KEY,
-                config.VIDEO_API_URL
-            )
 
     def get_cookies(self):
         if not self.checked:
@@ -598,7 +598,7 @@ class YouTube:
             source_path,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
             if proc.returncode != 0 or not proc.stdout:
                 return None
             parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
@@ -735,7 +735,7 @@ class YouTube:
         extracted_ok = False
         inc_ffmpeg()
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
             if (proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0) and has_filters:
                 if proc.stderr:
                     logger.debug(
@@ -752,6 +752,7 @@ class YouTube:
                     _build_transcode_cmd(with_filters=False),
                     capture_output=True,
                     text=True,
+                    timeout=120,
                     check=False,
                 )
 
@@ -1038,6 +1039,10 @@ class YouTube:
             wait_sec = min(float(getattr(fw, "value", 30) or 30), 300.0)
             self._assistant_neg_cache[video_id] = time.monotonic() + wait_sec
             logger.debug("Assistant storage search FloodWait (%ss) for %s", wait_sec, video_id)
+            return None
+        except (pyro_errors.ChannelPrivate, pyro_errors.ChatAdminRequired) as ex:
+            self._assistant_neg_cache[video_id] = time.monotonic() + 300.0
+            logger.debug("Assistant storage channel inaccessible for %s: %s", video_id, sanitize_error(ex))
             return None
         except Exception as ex:
             logger.debug("Assistant storage search error for %s: %s", video_id, sanitize_error(ex))
