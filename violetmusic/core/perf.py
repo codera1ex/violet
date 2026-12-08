@@ -17,11 +17,13 @@ _tracked_tasks: set[asyncio.Task] = set()
 _loop_monitor_task: asyncio.Task | None = None
 
 _metrics: dict[str, deque[float]] = {
-    "search_ms": deque(maxlen=100),
-    "resolve_ms": deque(maxlen=100),
-    "vc_join_ms": deque(maxlen=100),
-    "cmd_to_audio_ms": deque(maxlen=100),
-    "transition_ms": deque(maxlen=100),
+    "search_ms": deque(maxlen=200),
+    "resolve_ms": deque(maxlen=200),
+    "cold_extract_ms": deque(maxlen=200),
+    "vc_join_ms": deque(maxlen=200),
+    "play_media_ms": deque(maxlen=200),
+    "cmd_to_audio_ms": deque(maxlen=200),
+    "transition_ms": deque(maxlen=200),
 }
 
 _loop_stats: dict[str, float | int] = {
@@ -36,6 +38,10 @@ _counters: dict[str, int] = {
     "cache_misses": 0,
     "tg_cache_hits": 0,
     "tg_cache_misses": 0,
+    "upload_success": 0,
+    "upload_failure": 0,
+    "pending_uploads": 0,
+    "cache_invalidations": 0,
 }
 
 
@@ -134,6 +140,22 @@ def record_tg_cache_miss() -> None:
     _counters["tg_cache_misses"] += 1
 
 
+def record_upload_success() -> None:
+    _counters["upload_success"] += 1
+
+
+def record_upload_failure() -> None:
+    _counters["upload_failure"] += 1
+
+
+def set_pending_uploads(count: int) -> None:
+    _counters["pending_uploads"] = max(0, int(count))
+
+
+def record_cache_invalidation() -> None:
+    _counters["cache_invalidations"] += 1
+
+
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -170,4 +192,8 @@ def get_perf_summary() -> dict:
     summary["tg_cache_hits"] = tg_hits
     summary["tg_cache_misses"] = tg_misses
     summary["tg_cache_hit_rate"] = round((tg_hits * 100.0 / tg_total), 1) if tg_total else 0.0
+    summary["upload_success"] = _counters["upload_success"]
+    summary["upload_failure"] = _counters["upload_failure"]
+    summary["pending_uploads"] = _counters["pending_uploads"]
+    summary["cache_invalidations"] = _counters["cache_invalidations"]
     return summary

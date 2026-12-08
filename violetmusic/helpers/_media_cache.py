@@ -185,6 +185,8 @@ async def get_cache_disk_mb() -> float:
 
 
 async def purge_expired_media_cache() -> int:
+    from violetmusic import anon, yt
+
     now = time.time()
     removed = 0
     active_paths: set[str] = set()
@@ -198,6 +200,12 @@ async def purge_expired_media_cache() -> int:
             valid_file, _ = await asyncio.to_thread(_file_valid_sync, file_path)
 
             if expired or (not valid_file and not row.get("tg_file_id")):
+                if file_path and (anon.is_file_in_use(file_path) or yt.is_path_upload_active(file_path)):
+                    try:
+                        active_paths.add(str(Path(file_path).resolve()))
+                    except OSError:
+                        pass
+                    continue
                 if file_path:
                     await asyncio.to_thread(_safe_remove_sync, file_path)
                 await db.delete_media_cache(cache_key)
@@ -221,6 +229,8 @@ async def purge_expired_media_cache() -> int:
             try:
                 resolved = str(entry.resolve())
                 if entry.is_file() and resolved not in active_paths:
+                    if anon.is_file_in_use(entry) or yt.is_path_upload_active(entry):
+                        continue
                     if _safe_remove_sync(entry):
                         orphan_count += 1
             except OSError:
@@ -240,7 +250,7 @@ async def purge_hot_disk_cache(
 ) -> int:
     if not CACHE_AUDIO_DIR.is_dir():
         return 0
-    from violetmusic import anon
+    from violetmusic import anon, yt
 
     now = time.time()
     protected = _protected_db_names()
@@ -261,12 +271,13 @@ async def purge_hot_disk_cache(
     for entry, age_sec in await asyncio.to_thread(_list_candidates):
         if age_sec < hot_ttl_seconds:
             continue
-        if anon.is_file_in_use(entry):
+        if anon.is_file_in_use(entry) or yt.is_path_upload_active(entry):
             continue
         video_id = entry.name.split(".", 1)[0]
         tg_row = await get_tg_cached_audio(video_id)
         if (tg_row and tg_row.get("tg_file_id")) or age_sec >= orphan_ttl_seconds:
             if await asyncio.to_thread(_safe_remove_sync, entry):
+                yt.mark_disk_expired(video_id)
                 removed += 1
 
     if removed:

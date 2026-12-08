@@ -717,7 +717,27 @@ class Database:
             )
             conn.commit()
 
-        await self._run(_q, cache_key, last_accessed_at)
+        try:
+            await self._run(_q, cache_key, last_accessed_at)
+        except Exception as ex:
+            logger.debug("touch_media_cache failed for %s: %s", cache_key, ex)
+
+    async def touch_tg_cached_audio(self, video_id: str) -> None:
+        def _q(conn: sqlite3.Connection, vid: str, ts: float):
+            conn.execute(
+                """
+                UPDATE media_cache
+                SET last_accessed_at = ?, hit_count = hit_count + 1
+                WHERE video_id = ? OR cache_key = ?
+                """,
+                (ts, vid, f"{vid}:audio"),
+            )
+            conn.commit()
+
+        try:
+            await self._run(_q, video_id, time.time())
+        except Exception as ex:
+            logger.debug("touch_tg_cached_audio failed for %s: %s", video_id, ex)
 
     async def upsert_media_cache(
         self,
@@ -809,7 +829,11 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-        return await self._run(_q, video_id)
+        try:
+            return await self._run(_q, video_id)
+        except Exception as ex:
+            logger.debug("get_tg_cached_audio failed for %s: %s", video_id, ex)
+            return None
 
     async def save_tg_cached_audio(
         self,
@@ -831,59 +855,75 @@ class Database:
         ):
             now = time.time()
             cache_key = f"{vid}:audio"
-            conn.execute(
-                """
-                INSERT INTO media_cache (
-                    cache_key, video_id, file_path, file_size,
-                    created_at, expires_at, last_accessed_at, hit_count,
-                    tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
-                    title, duration
-                ) VALUES (?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    video_id = excluded.video_id,
-                    tg_file_id = excluded.tg_file_id,
-                    tg_chat_id = excluded.tg_chat_id,
-                    tg_message_id = excluded.tg_message_id,
-                    tg_cached_at = excluded.tg_cached_at,
-                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_cache.title END,
-                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE media_cache.duration END,
-                    expires_at = MAX(media_cache.expires_at, excluded.expires_at),
-                    last_accessed_at = excluded.last_accessed_at
-                """,
-                (
-                    cache_key,
-                    vid,
-                    now,
-                    now + (365 * 86400),
-                    now,
-                    fid,
-                    cid,
-                    mid,
-                    now,
-                    t,
-                    int(dur or 0),
-                ),
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO media_cache (
+                        cache_key, video_id, file_path, file_size,
+                        created_at, expires_at, last_accessed_at, hit_count,
+                        tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
+                        title, duration
+                    ) VALUES (?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        video_id = excluded.video_id,
+                        tg_file_id = excluded.tg_file_id,
+                        tg_chat_id = excluded.tg_chat_id,
+                        tg_message_id = excluded.tg_message_id,
+                        tg_cached_at = excluded.tg_cached_at,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_cache.title END,
+                        duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE media_cache.duration END,
+                        expires_at = MAX(media_cache.expires_at, excluded.expires_at),
+                        last_accessed_at = excluded.last_accessed_at
+                    """,
+                    (
+                        cache_key,
+                        vid,
+                        now,
+                        now + (365 * 86400),
+                        now,
+                        fid,
+                        cid,
+                        mid,
+                        now,
+                        t,
+                        int(dur or 0),
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
-        await self._run(_q, video_id, tg_file_id, tg_chat_id, tg_message_id, title, duration)
+        try:
+            await self._run(_q, video_id, tg_file_id, tg_chat_id, tg_message_id, title, duration)
+        except Exception as ex:
+            logger.warning("save_tg_cached_audio failed for %s: %s", video_id, ex)
 
     async def invalidate_tg_cached_audio(self, video_id: str) -> None:
         def _q(conn: sqlite3.Connection, vid: str):
-            conn.execute(
-                """
-                UPDATE media_cache
-                SET tg_file_id = NULL,
-                    tg_chat_id = NULL,
-                    tg_message_id = NULL,
-                    tg_cached_at = NULL
-                WHERE video_id = ? OR cache_key = ?
-                """,
-                (vid, f"{vid}:audio"),
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE media_cache
+                    SET tg_file_id = NULL,
+                        tg_chat_id = NULL,
+                        tg_message_id = NULL,
+                        tg_cached_at = NULL
+                    WHERE video_id = ? OR cache_key = ?
+                    """,
+                    (vid, f"{vid}:audio"),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
-        await self._run(_q, video_id)
+        try:
+            await self._run(_q, video_id)
+        except Exception as ex:
+            logger.debug("invalidate_tg_cached_audio failed for %s: %s", video_id, ex)
 
     async def get_tg_cache_count(self) -> int:
         def _q(conn: sqlite3.Connection) -> int:
@@ -896,7 +936,11 @@ class Database:
             ).fetchone()
             return int(row["cnt"]) if row else 0
 
-        return await self._run(_q)
+        try:
+            return await self._run(_q)
+        except Exception as ex:
+            logger.debug("get_tg_cache_count failed: %s", ex)
+            return 0
 
     # USER FAVORITES METHODS
     async def is_favorite(self, user_id: int, video_id: str) -> bool:

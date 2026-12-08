@@ -27,6 +27,9 @@ from violetmusic.core.perf import (
     record_cache_hit,
     record_cache_miss,
     record_metric,
+    record_upload_failure,
+    record_upload_success,
+    set_pending_uploads,
     spawn_tracked_task,
 )
 from violetmusic.helpers import ExternalMediaApi, Track, utils
@@ -48,6 +51,7 @@ class YouTube:
         self._inflight_downloads = self._inflight
         self._progressive_states: dict[tuple[str, bool], tuple[asyncio.Event, dict]] = {}
         self._inflight_tg_uploads: set[str] = set()
+        self._upload_states: dict[str, tuple[str, float]] = {}
         self._deno_logged = False
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
@@ -845,6 +849,39 @@ class YouTube:
         except Exception:
             return False
 
+    def set_upload_state(self, video_id: str, state: str) -> None:
+        if video_id:
+            self._upload_states[video_id] = (state, time.time())
+
+    def get_upload_state(self, video_id: str) -> str | None:
+        entry = self._upload_states.get(video_id)
+        return entry[0] if entry else None
+
+    def is_upload_active(self, video_id: str, orphan_timeout: float = 1800.0) -> bool:
+        if video_id in self._inflight_tg_uploads:
+            entry = self._upload_states.get(video_id)
+            if not entry or (time.time() - entry[1]) < orphan_timeout:
+                return True
+        entry = self._upload_states.get(video_id)
+        if not entry:
+            return False
+        state, updated_at = entry
+        if state in ("UPLOAD_PENDING", "UPLOADING", "RETRY_PENDING"):
+            return (time.time() - updated_at) < orphan_timeout
+        return False
+
+    def is_path_upload_active(
+        self, file_path: str | Path, orphan_timeout: float = 1800.0
+    ) -> bool:
+        video_id = Path(file_path).name.split(".", 1)[0]
+        return self.is_upload_active(video_id, orphan_timeout=orphan_timeout)
+
+    def mark_disk_expired(self, video_id: str) -> None:
+        if video_id in self._upload_states:
+            state, _ = self._upload_states[video_id]
+            if state in ("DOWNLOADED", "TG_CACHED", "UPLOAD_FAILED"):
+                self.set_upload_state(video_id, "DISK_EXPIRED")
+
     def schedule_tg_upload(
         self,
         video_id: str,
@@ -862,44 +899,87 @@ class YouTube:
         ):
             return
         self._inflight_tg_uploads.add(video_id)
+        self.set_upload_state(video_id, "UPLOAD_PENDING")
+        set_pending_uploads(len(self._inflight_tg_uploads))
 
         async def _upload() -> None:
-            try:
-                from violetmusic import app
-                from violetmusic.helpers._media_cache import (
-                    get_tg_cached_audio,
-                    save_tg_cached_audio,
-                )
+            from pyrogram import errors as pyro_errors
+            from violetmusic import app
+            from violetmusic.helpers._media_cache import (
+                get_tg_cached_audio,
+                save_tg_cached_audio,
+            )
 
+            max_attempts = 3
+            try:
                 existing = await get_tg_cached_audio(video_id)
                 if existing and existing.get("tg_file_id"):
+                    self.set_upload_state(video_id, "TG_CACHED")
                     return
+
                 safe_title = (title or "Unknown")[:64]
-                msg = await app.send_audio(
-                    chat_id=storage_chat_id,
-                    audio=file_path,
-                    title=safe_title,
-                    duration=int(duration or 0),
-                    performer="Violet Music",
-                    caption=f"🎵 {safe_title}\n🆔 <code>{video_id}</code>",
-                )
-                audio_obj = getattr(msg, "audio", None)
-                if msg and audio_obj and getattr(audio_obj, "file_id", None):
-                    await save_tg_cached_audio(
-                        video_id=video_id,
-                        tg_file_id=audio_obj.file_id,
-                        tg_chat_id=msg.chat.id,
-                        tg_message_id=msg.id,
-                        title=safe_title,
-                        duration=int(duration or 0),
-                    )
-                    logger.info("tg_cloud_upload ok id=%s msg_id=%s", video_id, msg.id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as ex:
-                logger.debug("tg_cloud_upload failed for %s: %s", video_id, sanitize_error(ex))
+                for attempt in range(1, max_attempts + 1):
+                    if not os.path.isfile(file_path):
+                        self.set_upload_state(video_id, "UPLOAD_FAILED")
+                        record_upload_failure()
+                        return
+                    self.set_upload_state(video_id, "UPLOADING")
+                    try:
+                        msg = await app.send_audio(
+                            chat_id=storage_chat_id,
+                            audio=file_path,
+                            title=safe_title,
+                            duration=int(duration or 0),
+                            performer="Violet Music",
+                            caption=f"🎵 {safe_title}\n🆔 <code>{video_id}</code>",
+                        )
+                        audio_obj = getattr(msg, "audio", None)
+                        if msg and audio_obj and getattr(audio_obj, "file_id", None):
+                            await save_tg_cached_audio(
+                                video_id=video_id,
+                                tg_file_id=audio_obj.file_id,
+                                tg_chat_id=msg.chat.id,
+                                tg_message_id=msg.id,
+                                title=safe_title,
+                                duration=int(duration or 0),
+                            )
+                            self.set_upload_state(video_id, "TG_CACHED")
+                            record_upload_success()
+                            logger.info("tg_cloud_upload ok id=%s msg_id=%s", video_id, msg.id)
+                            return
+                        raise RuntimeError("Telegram send_audio returned no audio file_id")
+                    except asyncio.CancelledError:
+                        raise
+                    except pyro_errors.FloodWait as fw:
+                        delay = min(float(getattr(fw, "value", 5) or 5) + 1.0, 60.0)
+                        if attempt < max_attempts:
+                            self.set_upload_state(video_id, "RETRY_PENDING")
+                            await asyncio.sleep(delay)
+                            continue
+                        self.set_upload_state(video_id, "UPLOAD_FAILED")
+                        record_upload_failure()
+                        logger.warning(
+                            "tg_cloud_upload FloodWait exhausted for %s", video_id
+                        )
+                        return
+                    except Exception as ex:
+                        if attempt < max_attempts:
+                            delay = min(2.0 ** attempt, 16.0)
+                            self.set_upload_state(video_id, "RETRY_PENDING")
+                            await asyncio.sleep(delay)
+                            continue
+                        self.set_upload_state(video_id, "UPLOAD_FAILED")
+                        record_upload_failure()
+                        logger.debug(
+                            "tg_cloud_upload failed for %s after %d attempts: %s",
+                            video_id,
+                            max_attempts,
+                            sanitize_error(ex),
+                        )
+                        return
             finally:
                 self._inflight_tg_uploads.discard(video_id)
+                set_pending_uploads(len(self._inflight_tg_uploads))
 
         spawn_tracked_task(_upload(), name=f"tg_upload:{video_id}")
 
@@ -1252,6 +1332,7 @@ class YouTube:
                 final_path = source_path
 
         if final_path:
+            self.set_upload_state(video_id, "DOWNLOADED")
             await put_cached_audio(
                 f"{video_id}:audio",
                 video_id,
@@ -1271,6 +1352,8 @@ class YouTube:
         t_fin = metrics["t_finished"] or t_end
         ydl_init_ms = metrics["ydl_init_ms"]
         extract_info_ms = metrics["extract_info_ms"]
+        if extract_info_ms > 0:
+            record_metric("cold_extract_ms", extract_info_ms)
         first_hook_ms = max(0.0, (t_first - t_hook_init) * 1000.0)
         download_ms = max(0.0, (t_fin - t_first) * 1000.0)
         postprocess_ms = max(0.0, (t_end - t_fin) * 1000.0)

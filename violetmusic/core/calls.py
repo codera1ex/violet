@@ -19,6 +19,7 @@ from violetmusic import (app, config, db, lang, logger,
                    queue, userbot, yt)
 from violetmusic.core.perf import (
     record_cache_hit,
+    record_cache_invalidation,
     record_cache_miss,
     record_metric,
     record_tg_cache_hit,
@@ -266,6 +267,10 @@ class TgCall(PyTgCalls):
                 elapsed = (time.perf_counter() - t0) * 1000
                 record_cache_hit()
                 record_metric("resolve_ms", elapsed)
+                spawn_tracked_task(
+                    db.touch_media_cache(f"{media.id}:audio", time.time()),
+                    name=f"touch_disk:{media.id}",
+                )
                 logger.info(
                     "resolve_playable_path cache_hit (%s) in %.0fms",
                     media.id,
@@ -302,6 +307,10 @@ class TgCall(PyTgCalls):
                         elapsed = (time.perf_counter() - t0) * 1000
                         record_tg_cache_hit()
                         record_metric("resolve_ms", elapsed)
+                        spawn_tracked_task(
+                            db.touch_tg_cached_audio(media.id),
+                            name=f"touch_tg:{media.id}",
+                        )
                         logger.info(
                             "resolve_playable_path tg_cache_hit (%s) in %.0fms",
                             media.id,
@@ -315,6 +324,7 @@ class TgCall(PyTgCalls):
                         sanitize_error(ex),
                     )
                 await invalidate_tg_cached_audio(media.id)
+                record_cache_invalidation()
 
             record_tg_cache_miss()
         elif cached := yt._find_cached_file(media.id, media.video):
@@ -480,6 +490,8 @@ class TgCall(PyTgCalls):
                     from violetmusic.plugins.misc import schedule_prefetch
 
                     schedule_prefetch(chat_id, lookahead=1)
+                total_ms = (time.perf_counter() - t0) * 1000
+                record_metric("play_media_ms", total_ms)
                 logger.info(
                     "play_media chat=%s id=%s source=%s prep=%.0fms tgcalls_play=%.0fms total=%.0fms",
                     chat_id,
@@ -487,7 +499,7 @@ class TgCall(PyTgCalls):
                     source_label,
                     prep_ms,
                     tgcalls_play_ms,
-                    (time.perf_counter() - t0) * 1000,
+                    total_ms,
                 )
 
                 _mood = yt.detect_mood(
