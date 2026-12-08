@@ -195,10 +195,19 @@ async def vc_watcher(sleep: int = 10, grace_period: int | None = None):
                 pass
 
 
-if getattr(config, "AUTO_END", True):
-    tasks.append(asyncio.create_task(vc_watcher()))
-if getattr(config, "AUTO_LEAVE", True):
-    tasks.append(asyncio.create_task(auto_leave()))
-tasks.append(asyncio.create_task(track_time()))
-tasks.append(asyncio.create_task(update_timer()))
-tasks.append(asyncio.create_task(media_cache_cleanup_loop()))
+_bg_tasks_started = False
+
+
+def start_background_tasks() -> list[asyncio.Task]:
+    global _bg_tasks_started
+    if _bg_tasks_started and any(not t.done() for t in tasks):
+        return tasks
+    _bg_tasks_started = True
+    if getattr(config, "AUTO_END", True):
+        tasks.append(asyncio.create_task(vc_watcher(), name="vc_watcher"))
+    if getattr(config, "AUTO_LEAVE", True):
+        tasks.append(asyncio.create_task(auto_leave(), name="auto_leave"))
+    tasks.append(asyncio.create_task(track_time(), name="track_time"))
+    tasks.append(asyncio.create_task(update_timer(), name="update_timer"))
+    tasks.append(asyncio.create_task(media_cache_cleanup_loop(), name="media_cache_cleanup"))
+    return tasks

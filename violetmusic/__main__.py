@@ -44,6 +44,9 @@ async def main():
         importlib.import_module(f"violetmusic.plugins.{module}")
     logger.info(f"Loaded {len(all_modules)} modules.")
 
+    from violetmusic.plugins.misc import start_background_tasks
+    start_background_tasks()
+
     startup_io = []
     if getattr(config, "COOKIES_URL", None):
         startup_io.append(yt.save_cookies(getattr(config, "COOKIES_URL", None)))

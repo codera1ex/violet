@@ -145,6 +145,38 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res2)
         self.assertEqual(mock_gcm.await_count, 1)
 
+    async def test_misc_import_without_loop_and_start_background_tasks(self):
+        import asyncio
+        import importlib
+        import sys
+        from violetmusic import tasks
+
+        orig_misc = sys.modules.pop("violetmusic.plugins.misc", None)
+        orig_tasks = list(tasks)
+        tasks.clear()
+        try:
+            # Import in a worker thread with no running asyncio event loop
+            misc_mod = await asyncio.to_thread(importlib.import_module, "violetmusic.plugins.misc")
+            self.assertEqual(len(tasks), 0)
+
+            created = misc_mod.start_background_tasks()
+            first_count = len(created)
+            self.assertGreaterEqual(first_count, 3)
+
+            # Second call is idempotent
+            created_again = misc_mod.start_background_tasks()
+            self.assertEqual(len(created_again), first_count)
+        finally:
+            for t in list(tasks):
+                if not t.done():
+                    t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            tasks.clear()
+            tasks.extend(orig_tasks)
+            if orig_misc is not None:
+                sys.modules["violetmusic.plugins.misc"] = orig_misc
+
 
 if __name__ == "__main__":
     unittest.main()
