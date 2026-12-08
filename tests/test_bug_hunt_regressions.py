@@ -453,9 +453,14 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn(config.AUDIO_BITRATE, cmd_str)
             self.assertIn("48000", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
-            self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
+            self.assertIn("volume=-1.5dB", cmd_str)
+            self.assertIn("highpass=f=32", cmd_str)
+            self.assertIn("bass=g=0.5:f=95:w=0.65", cmd_str)
+            self.assertIn("treble=g=-1.2:f=5000:w=0.7", cmd_str)
+            self.assertIn("dynaudnorm=f=250:g=31:p=0.75:m=3.5:c=1", cmd_str)
+            self.assertIn("alimiter=limit=0.812:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertLess(cmd_str.index("aresample=48000"), cmd_str.index("alimiter="))
             self.assertNotIn("loudnorm=", cmd_str)
             self.assertNotIn("equalizer=", cmd_str)
         finally:
@@ -811,9 +816,14 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-ar 48000", cmd_str)
             self.assertIn("-ac 2", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
-            self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
+            self.assertIn("volume=-1.5dB", cmd_str)
+            self.assertIn("highpass=f=32", cmd_str)
+            self.assertIn("bass=g=0.5:f=95:w=0.65", cmd_str)
+            self.assertIn("treble=g=-1.2:f=5000:w=0.7", cmd_str)
+            self.assertIn("dynaudnorm=f=250:g=31:p=0.75:m=3.5:c=1", cmd_str)
+            self.assertIn("alimiter=limit=0.812:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertLess(cmd_str.index("aresample=48000"), cmd_str.index("alimiter="))
             self.assertNotIn("loudnorm=", cmd_str)
             self.assertNotIn("equalizer=", cmd_str)
 
@@ -1046,9 +1056,11 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-filter_threads 1", cmd_str)
             self.assertIn("-c:a aac", cmd_str)
             self.assertIn("-b:a 192k", cmd_str)
-            self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
+            self.assertIn("volume=-1.5dB", cmd_str)
+            self.assertIn("highpass=f=32", cmd_str)
+            self.assertIn("alimiter=limit=0.812:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertLess(cmd_str.index("aresample=48000"), cmd_str.index("alimiter="))
             self.assertNotIn("loudnorm=", cmd_str)
             self.assertNotIn("equalizer=", cmd_str)
         finally:
@@ -1411,44 +1423,50 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         async def _fake_resolve_recovery(cand, **kwargs):
             return good_path if cand.id == "goodCand004" else None
 
-        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
-             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
-             patch(
-                 "violetmusic.core.calls.yt.search_related_candidates",
-                 new_callable=AsyncMock,
-                 side_effect=[bad_cands, [good_cand]],
-             ) as mock_search, \
-             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve_recovery), \
-             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
-            ok = await calls._try_autoplay(chat_id, last_media)
+        from violetmusic import yt as shared_yt
+        shared_yt._failed_track_cooldown.clear()
+        try:
+            with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+                 patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
+                 patch(
+                     "violetmusic.core.calls.yt.search_related_candidates",
+                     new_callable=AsyncMock,
+                     side_effect=[bad_cands, [good_cand]],
+                 ) as mock_search, \
+                 patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve_recovery), \
+                 patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+                ok = await calls._try_autoplay(chat_id, last_media)
 
-        self.assertTrue(ok)
-        self.assertEqual(mock_search.await_count, 2)
-        self.assertEqual(mock_play.await_count, 1)
-        self.assertEqual(mock_play.await_args.args[2].id, "goodCand004")
-        for b in bad_cands:
-            self.assertIn(b.id, calls._history[chat_id])
+            self.assertTrue(ok)
+            self.assertEqual(mock_search.await_count, 2)
+            self.assertEqual(mock_play.await_count, 1)
+            self.assertEqual(mock_play.await_args.args[2].id, "goodCand004")
+            for b in bad_cands:
+                self.assertTrue(shared_yt.is_track_in_cooldown(b.id))
+                self.assertNotIn(b.id, calls._history[chat_id])
 
-        # Verify bounded termination when all primary + recovery candidates fail
-        chat_id_fail = -100777999006
-        queue.clear(chat_id_fail)
-        bad_primary = [Track(id=f"failP0000{i}", title=f"Fail P {i}") for i in range(6)]
-        bad_recovery = [Track(id=f"failR0000{i}", title=f"Fail R {i}") for i in range(4)]
+            # Verify bounded termination when all primary + recovery candidates fail
+            chat_id_fail = -100777999006
+            queue.clear(chat_id_fail)
+            bad_primary = [Track(id=f"failP0000{i}", title=f"Fail P {i}") for i in range(6)]
+            bad_recovery = [Track(id=f"failR0000{i}", title=f"Fail R {i}") for i in range(4)]
 
-        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
-             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
-             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock) as mock_edit, \
-             patch(
-                 "violetmusic.core.calls.yt.search_related_candidates",
-                 new_callable=AsyncMock,
-                 side_effect=[bad_primary, bad_recovery],
-             ), \
-             patch.object(calls, "resolve_playable_path", new_callable=AsyncMock, return_value=None) as mock_res:
-            ok_fail = await calls._try_autoplay(chat_id_fail, last_media)
+            with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+                 patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=status_msg), \
+                 patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock) as mock_edit, \
+                 patch(
+                     "violetmusic.core.calls.yt.search_related_candidates",
+                     new_callable=AsyncMock,
+                     side_effect=[bad_primary, bad_recovery],
+                 ), \
+                 patch.object(calls, "resolve_playable_path", new_callable=AsyncMock, return_value=None) as mock_res:
+                ok_fail = await calls._try_autoplay(chat_id_fail, last_media)
 
-        self.assertFalse(ok_fail)
-        self.assertLessEqual(mock_res.await_count, 5)
-        self.assertTrue(mock_edit.await_count >= 1)
+            self.assertFalse(ok_fail)
+            self.assertLessEqual(mock_res.await_count, 5)
+            self.assertTrue(mock_edit.await_count >= 1)
+        finally:
+            shared_yt._failed_track_cooldown.clear()
 
     async def test_pytgcalls_decorators_log_premature_stream_end_and_unhandled_updates(self):
         import time
@@ -1613,25 +1631,31 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         async def _fake_resolve(cand, **kwargs):
             return str(good_file) if cand.id == "pfOffGood02" else None
 
-        with patch.object(config, "PREFETCH_ENABLED", False), \
-             patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
-             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=SimpleNamespace(id=77)), \
-             patch(
-                 "violetmusic.core.calls.yt.search_related_candidates",
-                 new_callable=AsyncMock,
-                 return_value=[cand_bad, cand_good],
-             ), \
-             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve), \
-             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
-            calls.schedule_autoplay_prefetch(chat_id, finished)
-            self.assertNotIn(chat_id, calls._autoplay_prefetch_tasks)
-            async with utils.get_chat_lock(chat_id):
-                await calls.play_next(chat_id)
+        from violetmusic import yt as shared_yt
+        shared_yt._failed_track_cooldown.clear()
+        try:
+            with patch.object(config, "PREFETCH_ENABLED", False), \
+                 patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+                 patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=SimpleNamespace(id=77)), \
+                 patch(
+                     "violetmusic.core.calls.yt.search_related_candidates",
+                     new_callable=AsyncMock,
+                     return_value=[cand_bad, cand_good],
+                 ), \
+                 patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve), \
+                 patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+                calls.schedule_autoplay_prefetch(chat_id, finished)
+                self.assertNotIn(chat_id, calls._autoplay_prefetch_tasks)
+                async with utils.get_chat_lock(chat_id):
+                    await calls.play_next(chat_id)
 
-        self.assertFalse(utils.get_chat_lock(chat_id).locked())
-        self.assertEqual(mock_play.await_count, 1)
-        self.assertEqual(mock_play.await_args.args[2].id, "pfOffGood02")
-        self.assertIn("pfOffBad001", calls._history[chat_id])
+            self.assertFalse(utils.get_chat_lock(chat_id).locked())
+            self.assertEqual(mock_play.await_count, 1)
+            self.assertEqual(mock_play.await_args.args[2].id, "pfOffGood02")
+            self.assertTrue(shared_yt.is_track_in_cooldown("pfOffBad001"))
+            self.assertNotIn("pfOffBad001", calls._history[chat_id])
+        finally:
+            shared_yt._failed_track_cooldown.clear()
 
     async def test_partial_download_rejected_and_not_cached_or_played(self):
         from violetmusic.core.youtube import YouTube
@@ -1774,6 +1798,150 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(utils.get_chat_lock(chat_id).locked())
         self.assertFalse(await db.get_call(chat_id))
+
+    async def test_failed_track_cooldown_expiry_manual_bypass_and_permanent_error_stop(self):
+        from yt_dlp.utils import DownloadError
+        from violetmusic import yt as shared_yt
+        from violetmusic.core.youtube import YouTube
+        from violetmusic.helpers import _media_cache
+
+        shared_yt._failed_track_cooldown.clear()
+        try:
+            # 1. Record temporary cooldown -> excluded from autoplay -> expires -> eligible again
+            t_clock = [1000.0]
+            with patch("violetmusic.core.youtube.time.monotonic", side_effect=lambda: t_clock[0]):
+                shared_yt.FAILED_TRACK_COOLDOWN_SEC = 10.0
+                shared_yt.record_track_failure("coolVid0001", "http_403")
+                self.assertTrue(shared_yt.is_track_in_cooldown("coolVid0001"))
+                self.assertIn("coolVid0001", shared_yt.get_cooldown_ids())
+
+                # Repeated same-cycle candidate skipped by autoplay when search returns it anyway
+                calls = TgCall()
+                chat_id = -100777999010
+                seed = Track(id="coolSeed001", title="Seed")
+                dup_bad = Track(id="coolVid0001", title="Cooling Bad")
+                good = Track(id="coolGood002", title="Fresh Track")
+                resolved_ids: list[str] = []
+
+                async def _resolve_check(cand, **kwargs):
+                    resolved_ids.append(cand.id)
+                    return str(self.tmp_path / f"{cand.id}.m4a") if cand.id == "coolGood002" else None
+
+                (self.tmp_path / "coolGood002.m4a").write_bytes(b"ftypM4A" + b"g" * 20480)
+                with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+                     patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=SimpleNamespace(id=88)), \
+                     patch("violetmusic.core.calls.yt.search_related_candidates", new_callable=AsyncMock, return_value=[dup_bad, dup_bad, good]) as mock_sr, \
+                     patch.object(calls, "resolve_playable_path", side_effect=_resolve_check), \
+                     patch.object(calls, "play_media", new_callable=AsyncMock):
+                    ok = await calls._try_autoplay(chat_id, seed)
+
+                self.assertTrue(ok)
+                self.assertEqual(resolved_ids, ["coolGood002"])
+                self.assertIn("coolVid0001", mock_sr.await_args.kwargs["exclude_ids"])
+
+                # 2. Manual play bypasses cooldown and clears cooldown on success
+                manual_file = self.tmp_path / "coolVid0001.m4a"
+                manual_file.write_bytes(b"ftypM4A" + b"m" * 20480)
+                manual_track = Track(id="coolVid0001", title="Manual Track", duration_sec=180, video=False)
+                orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+                _media_cache.CACHE_AUDIO_DIR = self.tmp_path / "manual_bypass_cache"
+                _media_cache.CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                try:
+                    with patch("violetmusic.core.calls.yt.prepare_progressive_or_full", new_callable=AsyncMock, return_value=(str(manual_file), False)), \
+                         patch("violetmusic.core.calls.yt.search_assistant_storage_channel", new_callable=AsyncMock, return_value=None):
+                        manual_path = await calls.resolve_playable_path(manual_track)
+                    self.assertEqual(manual_path, str(manual_file))
+                    self.assertFalse(shared_yt.is_track_in_cooldown("coolVid0001"))
+                finally:
+                    _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+                # 3. Cooldown expiry makes track eligible for autoplay again
+                shared_yt.record_track_failure("coolVid0001", "http_403")
+                self.assertTrue(shared_yt.is_track_in_cooldown("coolVid0001"))
+                t_clock[0] += 11.0
+                self.assertFalse(shared_yt.is_track_in_cooldown("coolVid0001"))
+                self.assertNotIn("coolVid0001", shared_yt.get_cooldown_ids())
+        finally:
+            shared_yt._failed_track_cooldown.clear()
+            shared_yt.FAILED_TRACK_COOLDOWN_SEC = 300.0
+
+        # 4. Permanent error stops immediately on attempt 1 (no pointless retries), transient backs off & recovers
+        yt_inst = YouTube()
+        yt_inst.RETRY_BACKOFF_BASE_SEC = 0.01
+        perm_attempts = 0
+
+        class _PermanentYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                nonlocal perm_attempts
+                perm_attempts += 1
+                raise DownloadError("ERROR: Video unavailable. This video is private.")
+
+        with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _PermanentYDL(opts)), \
+             patch.object(yt_inst, "get_cookies", return_value=None):
+            res_perm = await yt_inst._download_impl("permPriv001", video=False)
+
+        self.assertIsNone(res_perm)
+        self.assertEqual(perm_attempts, 1)
+        self.assertTrue(yt_inst.is_track_in_cooldown("permPriv001"))
+
+    async def test_smooth_vocal_filter_chain_and_peak_only_order_preserve_bitrate_and_high_quality(self):
+        from config import Config
+        from violetmusic.helpers import _media_cache
+
+        cfg = Config()
+        self.assertEqual(cfg.AUDIO_BITRATE, "192k")
+        self.assertEqual(cfg.VC_AUDIO_QUALITY, "HIGH")
+
+        mood, chain = YouTube.get_eq_profile("Hindi Acoustic", "Arijit")
+        self.assertEqual(
+            chain,
+            [
+                "volume=-1.5dB",
+                "highpass=f=32",
+                "aresample=48000",
+                "bass=g=0.5:f=95:w=0.65",
+                "treble=g=-1.2:f=5000:w=0.7",
+                "dynaudnorm=f=250:g=31:p=0.75:m=3.5:c=1",
+                "alimiter=limit=0.812:attack=5:release=50",
+            ],
+        )
+
+        # When AUDIO_VIBE_ENHANCE=False and AUDIO_PEAK_PROTECT=True, aresample still precedes alimiter
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "peak_only_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            src = self.tmp_path / "peak_only_in.webm"
+            src.write_bytes(b"OggS" + b"p" * 20480)
+            captured = []
+
+            def _fake_run(cmd, **kwargs):
+                captured.append(cmd)
+                Path(cmd[-1]).write_bytes(b"ftypM4A" + b"o" * 20480)
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch.object(config, "AUDIO_BITRATE", "192k"), \
+                 patch.object(config, "AUDIO_VIBE_ENHANCE", False), \
+                 patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+                 patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+                out = YouTube()._extract_audio_sync(str(src), "peakOnly01", title="Acoustic")
+
+            self.assertTrue(out and out.endswith(".m4a"))
+            cmd_str = " ".join(captured[0])
+            self.assertIn("-b:a 192k", cmd_str)
+            self.assertIn("-af aresample=48000,alimiter=limit=0.812:attack=5:release=50", cmd_str)
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
 
 if __name__ == "__main__":

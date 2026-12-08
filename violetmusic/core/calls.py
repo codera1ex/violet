@@ -381,7 +381,7 @@ class TgCall(PyTgCalls):
                     video_id=current_media.id or "",
                     title=current_media.title or "",
                     channel_name=getattr(current_media, "channel_name", None),
-                    exclude_ids=set(self._history[chat_id]),
+                    exclude_ids=set(self._history[chat_id]) | yt.get_cooldown_ids(),
                     exclude_titles=set(self._title_history[chat_id]),
                     video=current_media.video,
                     max_candidates=2,
@@ -728,11 +728,17 @@ class TgCall(PyTgCalls):
         setattr(media, "_is_progressive", is_progressive)
         elapsed = (time.perf_counter() - t0) * 1000
         if local_path:
+            yt.clear_track_failure(media.id)
             record_metric("resolve_ms", elapsed)
+        else:
+            if not yt.is_track_in_cooldown(media.id):
+                yt.record_track_failure(media.id, "resolve_failed")
         logger.info(
-            "resolve_playable_path %s (%s) in %.0fms",
+            "resolve_playable_path %s (%s) ok=%s cooldown=%s in %.0fms",
             "progressive_dl" if is_progressive else "disk_dl",
             media.id,
+            bool(local_path),
+            yt.is_track_in_cooldown(media.id),
             elapsed,
         )
         return local_path
@@ -1159,7 +1165,13 @@ class TgCall(PyTgCalls):
             tried_ids.add(last_media.id)
 
         if staged and staged.id:
-            if (
+            if yt.is_track_in_cooldown(staged.id):
+                logger.info(
+                    "Autoplay skipped staged candidate in cooldown chat=%s id=%s",
+                    chat_id,
+                    staged.id,
+                )
+            elif (
                 staged.id not in self._history[chat_id]
                 and not yt.is_duplicate_title(staged.title or "", set(self._title_history[chat_id]))
             ):
@@ -1173,7 +1185,8 @@ class TgCall(PyTgCalls):
                     chosen = staged
                     staged_ok = True
                 else:
-                    self._record_history(chat_id, staged.id, staged.title)
+                    if not yt.is_track_in_cooldown(staged.id):
+                        yt.record_track_failure(staged.id, "autoplay_staged_failed")
                     logger.warning(
                         "Autoplay staged candidate failed to resolve in chat=%s: %s (%r); falling back to search",
                         chat_id,
@@ -1183,6 +1196,7 @@ class TgCall(PyTgCalls):
 
         if not staged_ok:
             remaining_attempts = 5
+            cooldown_ids = yt.get_cooldown_ids()
 
             async def _ensure_msg():
                 nonlocal msg
@@ -1197,16 +1211,18 @@ class TgCall(PyTgCalls):
                 for cand in cands:
                     if remaining_attempts <= 0:
                         break
-                    if not cand.id or cand.id in tried_ids:
+                    if not cand.id or cand.id in tried_ids or cand.id in cooldown_ids:
                         continue
                     tried_ids.add(cand.id)
                     remaining_attempts -= 1
                     cand.file_path = await self.resolve_playable_path(cand)
                     if cand.file_path:
                         return cand
-                    self._record_history(chat_id, cand.id, cand.title)
+                    if not yt.is_track_in_cooldown(cand.id):
+                        yt.record_track_failure(cand.id, "autoplay_resolve_failed")
+                    cooldown_ids.add(cand.id)
                     logger.warning(
-                        "Autoplay candidate failed to resolve in chat=%s: %s (%r)",
+                        "Autoplay candidate failed to resolve in chat=%s: %s (%r) (cooldown applied)",
                         chat_id,
                         cand.id,
                         cand.title,
@@ -1217,7 +1233,7 @@ class TgCall(PyTgCalls):
                 video_id=last_media.id or "",
                 title=last_media.title or "",
                 channel_name=getattr(last_media, "channel_name", None),
-                exclude_ids=set(self._history[chat_id]) | tried_ids,
+                exclude_ids=set(self._history[chat_id]) | tried_ids | cooldown_ids,
                 exclude_titles=set(self._title_history[chat_id]),
                 video=last_media.video,
                 max_candidates=6,
@@ -1232,20 +1248,23 @@ class TgCall(PyTgCalls):
                     video_id="",
                     title=last_media.title or "",
                     channel_name=getattr(last_media, "channel_name", None),
-                    exclude_ids=set(self._history[chat_id]) | tried_ids,
+                    exclude_ids=set(self._history[chat_id]) | tried_ids | cooldown_ids,
                     exclude_titles=set(self._title_history[chat_id]),
                     video=last_media.video,
                     max_candidates=min(4, remaining_attempts),
                 )
                 fresh_recovery = [
-                    c for c in recovery_candidates if c.id and c.id not in tried_ids
+                    c
+                    for c in recovery_candidates
+                    if c.id and c.id not in tried_ids and c.id not in cooldown_ids
                 ]
                 if fresh_recovery:
                     logger.info(
-                        "Autoplay retrying %d recovery candidate(s) in chat=%s after %d failure(s)",
+                        "Autoplay retrying %d recovery candidate(s) in chat=%s after %d failure(s) (cooldown_excluded=%d)",
                         len(fresh_recovery),
                         chat_id,
                         len(candidates or ()),
+                        len(cooldown_ids),
                     )
                     if not await _ensure_msg():
                         return False

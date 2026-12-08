@@ -48,7 +48,7 @@ from violetmusic.helpers import ExternalMediaApi, Track, utils
 def sanitize_error(msg: str) -> str:
     text = re.sub(r"(?:https?|socks5h?)://[^\s]+", "<url>", str(msg or ""))
     text = re.sub(
-        r"(?i)\b(authorization|cookie|set-cookie|x-goog-[a-z0-9-]+)\s*[:=]\s*[^\r\n;]+",
+        r"(?i)\b(authorization|cookie|set-cookie|x-goog-[a-z0-9-]+|token|signature|sig)\s*[:=]\s*[^\r\n;]+",
         r"\1: <redacted>",
         text,
     )
@@ -98,6 +98,9 @@ class YouTube:
         self._inflight_tg_uploads: set[str] = set()
         self._upload_states: dict[str, tuple[str, float]] = {}
         self._assistant_neg_cache: dict[str, float] = {}
+        self._failed_track_cooldown: dict[str, tuple[float, str, int]] = {}
+        self.FAILED_TRACK_COOLDOWN_SEC = 300.0
+        self.RETRY_BACKOFF_BASE_SEC = 0.25
         self._deno_logged = False
         self.regex = re.compile(
             r"(https?://)?(www\.|m\.|music\.)?"
@@ -751,6 +754,47 @@ class YouTube:
             pass
         return tracks
 
+    def _prune_failed_cooldowns(self, now: float | None = None) -> float:
+        cur = time.monotonic() if now is None else now
+        expired = [vid for vid, (exp, _, _) in self._failed_track_cooldown.items() if cur >= exp]
+        for vid in expired:
+            self._failed_track_cooldown.pop(vid, None)
+        while len(self._failed_track_cooldown) > 512:
+            self._failed_track_cooldown.pop(next(iter(self._failed_track_cooldown)), None)
+        return cur
+
+    def record_track_failure(self, video_id: str, reason: str = "download_failed") -> float:
+        if not video_id:
+            return 0.0
+        now = self._prune_failed_cooldowns()
+        prev = self._failed_track_cooldown.get(video_id)
+        fails = (prev[2] + 1) if prev else 1
+        ttl = min(900.0, float(self.FAILED_TRACK_COOLDOWN_SEC) * min(fails, 3))
+        safe_reason = re.sub(r"[^a-z0-9_]+", "_", (reason or "download_failed").lower()).strip("_") or "download_failed"
+        self._failed_track_cooldown[video_id] = (now + ttl, safe_reason, fails)
+        logger.info(
+            "track_cooldown set id=%s reason=%s fails=%d ttl=%.0fs",
+            video_id,
+            safe_reason,
+            fails,
+            ttl,
+        )
+        return ttl
+
+    def clear_track_failure(self, video_id: str) -> None:
+        if video_id:
+            self._failed_track_cooldown.pop(video_id, None)
+
+    def is_track_in_cooldown(self, video_id: str) -> bool:
+        if not video_id:
+            return False
+        self._prune_failed_cooldowns()
+        return video_id in self._failed_track_cooldown
+
+    def get_cooldown_ids(self) -> set[str]:
+        self._prune_failed_cooldowns()
+        return set(self._failed_track_cooldown.keys())
+
     def _find_cached_file(self, video_id: str, video: bool) -> str | None:
         exts = ("mp4",) if video else ("webm", "opus", "m4a", "mp3")
         for ext in exts:
@@ -883,6 +927,51 @@ class YouTube:
             or "403 forbidden" in msg
         )
 
+    @staticmethod
+    def _is_transient_error(err: BaseException) -> bool:
+        msg = str(err).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection aborted",
+                "temporary failure",
+                "http error 429",
+                "http error 5",
+                "incomplete read",
+                "eof occurred",
+            )
+        )
+
+    @staticmethod
+    def _is_permanent_error(err: BaseException) -> bool:
+        msg = str(err).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "private video",
+                "video unavailable",
+                "members-only",
+                "has been removed by the uploader",
+                "copyright",
+                "sign in to confirm your age",
+            )
+        )
+
+    @classmethod
+    def _classify_ydl_error(cls, err: BaseException) -> str:
+        if cls._is_http_403_error(err):
+            return "http_403"
+        if cls._is_format_unavailable_error(err):
+            return "format_unavailable"
+        if cls._is_permanent_error(err):
+            return "permanent_unavailable"
+        if cls._is_transient_error(err):
+            return "transient_network"
+        return "extractor_error"
+
     def _build_fallback_ydl_opts(self, ydl_opts: dict, *, video: bool, cookie: str | None) -> dict:
         return {
             **ydl_opts,
@@ -924,9 +1013,12 @@ class YouTube:
         video: bool,
         cookie: str | None,
         consume_fn,
+        status_out: dict | None = None,
     ):
         attempts = self._yt_recovery_attempts(ydl_opts, video=video, cookie=cookie)
+        total_attempts = len(attempts)
         for idx, (label, attempt_opts) in enumerate(attempts):
+            attempt_no = idx + 1
             if idx > 0 and download:
                 self._cleanup_partial_downloads(video_id, video=video)
             with yt_dlp.YoutubeDL(attempt_opts) as active_ydl:
@@ -934,44 +1026,62 @@ class YouTube:
                     info = active_ydl.extract_info(url, download=download)
                     result = consume_fn(active_ydl, info)
                     if result:
+                        if status_out is not None:
+                            status_out["attempt"] = attempt_no
+                            status_out["label"] = label
                         return result
-                    if idx + 1 < len(attempts):
+                    if idx + 1 < total_attempts:
                         logger.warning(
-                            "yt-dlp %s attempt=%s returned empty result for %s; trying next strategy",
+                            "yt-dlp %s attempt=%d/%d (%s) returned empty result for %s; trying next strategy",
                             "download" if download else "stream",
+                            attempt_no,
+                            total_attempts,
                             label,
                             video_id,
                         )
                         continue
+                    if status_out is not None:
+                        status_out["reason"] = "empty_output"
                     return None
                 except (DownloadError, ExtractorError) as dl_err:
-                    is_fmt = self._is_format_unavailable_error(dl_err)
-                    is_403 = self._is_http_403_error(dl_err)
-                    has_next = idx + 1 < len(attempts)
-                    if (is_fmt or is_403) and has_next:
-                        reason = "http_403" if is_403 else "format_unavailable"
+                    reason = self._classify_ydl_error(dl_err)
+                    if status_out is not None:
+                        status_out["reason"] = reason
+                    has_next = (idx + 1 < total_attempts) and reason in (
+                        "http_403",
+                        "format_unavailable",
+                        "transient_network",
+                    )
+                    if has_next:
                         clients = (
                             attempt_opts.get("extractor_args", {})
                             .get("youtube", {})
                             .get("player_client")
                         )
                         logger.warning(
-                            "yt-dlp %s %s for %s (attempt=%s clients=%s cookie=%s proxy=%s): %s; retrying with fresh extraction",
+                            "yt-dlp %s %s for %s (attempt=%d/%d label=%s clients=%s cookie=%s proxy=%s): %s; retrying with fresh extraction",
                             "download" if download else "stream",
                             reason,
                             video_id,
+                            attempt_no,
+                            total_attempts,
                             label,
                             clients,
                             bool(cookie),
                             bool(config.YTDLP_PROXY_URL),
                             sanitize_error(dl_err),
                         )
+                        if reason in ("http_403", "transient_network") and self.RETRY_BACKOFF_BASE_SEC > 0:
+                            time.sleep(min(1.0, float(self.RETRY_BACKOFF_BASE_SEC) * (2 ** idx)))
                         continue
                     logger.warning(
-                        "yt-dlp %s failed for %s (attempt=%s cookie=%s proxy=%s): %s",
+                        "yt-dlp %s failed for %s (attempt=%d/%d label=%s reason=%s cookie=%s proxy=%s): %s",
                         "download" if download else "stream",
                         video_id,
+                        attempt_no,
+                        total_attempts,
                         label,
+                        reason,
                         bool(cookie),
                         bool(config.YTDLP_PROXY_URL),
                         sanitize_error(dl_err),
@@ -980,10 +1090,14 @@ class YouTube:
                         self._cleanup_partial_downloads(video_id, video=video)
                     return None
                 except Exception as ex:
+                    if status_out is not None:
+                        status_out["reason"] = "unexpected_error"
                     logger.warning(
-                        "yt-dlp %s unexpected error for %s (attempt=%s): %s",
+                        "yt-dlp %s unexpected error for %s (attempt=%d/%d label=%s): %s",
                         "download" if download else "stream",
                         video_id,
+                        attempt_no,
+                        total_attempts,
                         label,
                         sanitize_error(ex),
                     )
@@ -995,18 +1109,23 @@ class YouTube:
     @staticmethod
     def get_eq_profile(title: str = "", artist: str = "") -> tuple[str, list[str]]:
         mood = YouTube.detect_mood(f"{title} {artist}".strip())
-        spotify_pure_chain = (
-            "highpass=f=28",
-            "alimiter=limit=0.891:attack=5:release=50",
+        smooth_vocal_chain = (
+            "volume=-1.5dB",
+            "highpass=f=32",
+            f"aresample={config.AUDIO_SAMPLE_RATE}",
+            "bass=g=0.5:f=95:w=0.65",
+            "treble=g=-1.2:f=5000:w=0.7",
+            "dynaudnorm=f=250:g=31:p=0.75:m=3.5:c=1",
+            "alimiter=limit=0.812:attack=5:release=50",
         )
         profiles: dict[str, tuple[str, ...]] = {
-            "sad": spotify_pure_chain,
-            "romantic": spotify_pure_chain,
-            "chill_lofi": spotify_pure_chain,
-            "party_upbeat": spotify_pure_chain,
-            "neutral": spotify_pure_chain,
+            "sad": smooth_vocal_chain,
+            "romantic": smooth_vocal_chain,
+            "chill_lofi": smooth_vocal_chain,
+            "party_upbeat": smooth_vocal_chain,
+            "neutral": smooth_vocal_chain,
         }
-        return mood, list(profiles.get(mood, spotify_pure_chain))
+        return mood, list(profiles.get(mood, smooth_vocal_chain))
 
     def _extract_audio_sync(
         self,
@@ -1088,8 +1207,13 @@ class YouTube:
                         if not f.startswith(("equalizer=", "loudnorm=", "alimiter=", "aresample="))
                     )
                 if config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT:
-                    filters.append("alimiter=limit=0.891:attack=5:release=50")
-                    filters.append(f"aresample={config.AUDIO_SAMPLE_RATE}")
+                    aresample_filter = f"aresample={config.AUDIO_SAMPLE_RATE}"
+                    if "highpass=f=32" in filters:
+                        hp_idx = filters.index("highpass=f=32")
+                        filters.insert(hp_idx + 1, aresample_filter)
+                    else:
+                        filters.append(aresample_filter)
+                    filters.append("alimiter=limit=0.812:attack=5:release=50")
                 if filters:
                     base.extend(["-af", ",".join(filters)])
             base.append(str(tmp_path))
@@ -1832,6 +1956,7 @@ class YouTube:
                 }
 
             extracted_meta: dict = {"title": title, "artist": artist, "duration": duration}
+            dl_status: dict = {"reason": "extract_failed"}
 
             def _download():
                 def _consume_info(active_ydl, info) -> str | None:
@@ -1868,6 +1993,7 @@ class YouTube:
                         video=video,
                         cookie=cookie,
                         consume_fn=_consume_info,
+                        status_out=dl_status,
                     )
                     if downloaded_path:
                         return downloaded_path
@@ -1885,14 +2011,18 @@ class YouTube:
             duration = int(extracted_meta.get("duration") or duration or 0)
 
         if not source_path:
+            self.record_track_failure(video_id, dl_status.get("reason") or "extract_failed")
             return None
         try:
             if not os.path.isfile(source_path) or os.path.getsize(source_path) <= 10240:
                 self._cleanup_partial_downloads(video_id, video=video)
+                self.record_track_failure(video_id, "partial_file")
                 return None
         except OSError:
+            self.record_track_failure(video_id, "partial_file")
             return None
         if video:
+            self.clear_track_failure(video_id)
             return source_path
 
         final_path: str | None = None
@@ -1904,9 +2034,11 @@ class YouTube:
         else:
             logger.warning("Audio extraction failed validation for %s; rejecting partial/unplayable source", video_id)
             self._cleanup_partial_downloads(video_id, video=video)
+            self.record_track_failure(video_id, "ffmpeg_failed")
             return None
 
         if final_path:
+            self.clear_track_failure(video_id)
             if not self.is_upload_active(video_id):
                 self.set_upload_state(video_id, "DOWNLOADED")
             await put_cached_audio(
