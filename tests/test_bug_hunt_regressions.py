@@ -353,6 +353,32 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_play.call_args.args[2].id, "freshNext03")
         self.assertNotIn(chat_id, calls._staged_autoplay)
 
+    async def test_cookies_validation_and_atomic_save_fallback(self):
+        yt_inst = YouTube()
+        cookie_dir = self.tmp_path / "cookies"
+        cookie_dir.mkdir(parents=True, exist_ok=True)
+        yt_inst.cookie_dir = str(cookie_dir)
+
+        # Empty and HTML files must be ignored; valid Netscape cookie file selected
+        (cookie_dir / "empty.txt").write_text("", encoding="utf-8")
+        (cookie_dir / "html_err.txt").write_text("<html><body>404</body></html>", encoding="utf-8")
+        valid_cookie = cookie_dir / "valid.txt"
+        valid_cookie.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\t1\n", encoding="utf-8")
+
+        chosen = yt_inst.get_cookies()
+        self.assertEqual(Path(chosen).name, "valid.txt")
+
+        # Missing cookies returns None cleanly without raising
+        valid_cookie.unlink()
+        yt_inst.checked = False
+        self.assertIsNone(yt_inst.get_cookies())
+
+        # save_cookies handles network failure gracefully without crashing startup
+        with patch("violetmusic.core.youtube.utils.validate_external_url", return_value=True), \
+             patch("violetmusic.core.youtube.aiohttp.ClientSession", side_effect=RuntimeError("network down")):
+            await yt_inst.save_cookies(["https://batbin.me/abc123"])
+        self.assertIsNone(yt_inst.get_cookies())
+
 
 if __name__ == "__main__":
     unittest.main()

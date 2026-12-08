@@ -197,13 +197,30 @@ class YouTube:
             return "hindi_indic"
         return "english_other"
 
-    def get_cookies(self):
+    @staticmethod
+    def _is_valid_cookie_file(file_path: str) -> bool:
+        try:
+            if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
+                return False
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as fp:
+                head = fp.read(512).lstrip()
+            if not head or head.lower().startswith(("<!doctype", "<html")):
+                return False
+            return "\t" in head or head.startswith("#")
+        except OSError:
+            return False
+
+    def get_cookies(self) -> str | None:
         if not self.checked:
+            self.cookies = []
             if os.path.isdir(self.cookie_dir):
                 for file in os.listdir(self.cookie_dir):
                     if file.endswith(".txt"):
-                        self.cookies.append(f"{self.cookie_dir}/{file}")
+                        full_path = os.path.join(self.cookie_dir, file)
+                        if self._is_valid_cookie_file(full_path):
+                            self.cookies.append(full_path)
             self.checked = True
+        self.cookies = [c for c in self.cookies if os.path.isfile(c)]
         if not self.cookies:
             if not self.warned:
                 self.warned = True
@@ -212,22 +229,61 @@ class YouTube:
         return random.choice(self.cookies)
 
     async def save_cookies(self, urls: list[str]) -> None:
+        if not urls:
+            return
+        os.makedirs(self.cookie_dir, exist_ok=True)
         logger.info("Saving cookies from urls...")
-        async with aiohttp.ClientSession() as session:
-            for url in urls:
-                if not utils.validate_external_url(url):
-                    logger.warning("Skipping invalid cookies URL: %s", url)
-                    continue
-                name = url.split("/")[-1]
-                link = "https://batbin.me/raw/" + name
-                if not utils.validate_external_url(link):
-                    logger.warning("Skipping blocked cookies link: %s", link)
-                    continue
-                async with session.get(link) as resp:
-                    resp.raise_for_status()
-                    with open(f"{self.cookie_dir}/{name}.txt", "wb") as fw:
-                        fw.write(await resp.read())
-        logger.info(f"Cookies saved in {self.cookie_dir}.")
+        timeout = aiohttp.ClientTimeout(total=10, connect=5)
+        saved_count = 0
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for url in urls:
+                    if not await asyncio.to_thread(utils.validate_external_url, url):
+                        logger.warning("Skipping invalid cookies URL: %s", url)
+                        continue
+                    raw_name = url.rstrip("/").split("/")[-1].split("?")[0]
+                    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_name).strip("._")
+                    if not safe_name:
+                        continue
+                    link = f"https://batbin.me/raw/{safe_name}"
+                    if not await asyncio.to_thread(utils.validate_external_url, link):
+                        logger.warning("Skipping blocked cookies link: %s", link)
+                        continue
+                    try:
+                        async with session.get(link) as resp:
+                            if resp.status != 200:
+                                logger.warning("Cookies fetch HTTP %s for %s", resp.status, safe_name)
+                                continue
+                            data = await resp.read()
+                    except Exception as ex:
+                        logger.warning("Cookies fetch failed for %s: %s", safe_name, sanitize_error(ex))
+                        continue
+
+                    text_head = data[:512].decode("utf-8", errors="ignore").lstrip().lower()
+                    if not data or text_head.startswith(("<!doctype", "<html")):
+                        logger.warning("Skipping invalid/empty cookies payload for %s", safe_name)
+                        continue
+
+                    target_path = os.path.join(self.cookie_dir, f"{safe_name}.txt")
+                    tmp_path = f"{target_path}.tmp"
+                    try:
+                        with open(tmp_path, "wb") as fw:
+                            fw.write(data)
+                        os.replace(tmp_path, target_path)
+                        saved_count += 1
+                    except OSError as ex:
+                        logger.warning("Failed writing cookie file %s: %s", safe_name, ex)
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+        except Exception as ex:
+            logger.warning("Cookies session error: %s", sanitize_error(ex))
+        finally:
+            self.checked = False
+            self.warned = False
+        logger.info("Saved %d cookie file(s) in %s.", saved_count, self.cookie_dir)
 
     def valid(self, url: str) -> bool:
         return bool(re.match(self.regex, url))

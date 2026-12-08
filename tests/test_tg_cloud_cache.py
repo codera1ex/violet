@@ -44,6 +44,8 @@ def _install_missing_third_party_stubs() -> None:
     sys.modules["PIL"].ImageFilter = MagicMock()
     sys.modules["PIL"].ImageFont = MagicMock()
     sys.modules["PIL"].ImageOps = MagicMock()
+    sys.modules["aiohttp"].ClientTimeout = MagicMock
+    sys.modules["aiohttp"].ClientSession = MagicMock
     sys.modules["dotenv"].load_dotenv = lambda *a, **kw: False
     sys.modules["yt_dlp"].YoutubeDL = MagicMock
     sys.modules["yt_dlp.utils"].DownloadError = type("DownloadError", (Exception,), {})
