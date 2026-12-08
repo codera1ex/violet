@@ -28,8 +28,8 @@ class Config:
         self.SQLITE_PATH = getenv("SQLITE_PATH", "downloads/cache_audio/violetmusic.db")
         self.CACHE_TTL_DAYS = max(1, int(getenv("CACHE_TTL_DAYS", 7)))
 
-        raw_bitrate = getenv("AUDIO_BITRATE", "256k").strip().lower()
-        self.AUDIO_BITRATE = raw_bitrate if _BITRATE_RE.match(raw_bitrate) else "256k"
+        raw_bitrate = getenv("AUDIO_BITRATE", "192k").strip().lower()
+        self.AUDIO_BITRATE = raw_bitrate if _BITRATE_RE.match(raw_bitrate) else "192k"
         self.AUDIO_SAMPLE_RATE = int(getenv("AUDIO_SAMPLE_RATE", 48000))
         if self.AUDIO_SAMPLE_RATE not in (8000, 12000, 16000, 24000, 48000):
             self.AUDIO_SAMPLE_RATE = 48000

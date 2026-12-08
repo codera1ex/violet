@@ -775,44 +775,19 @@ class YouTube:
     @staticmethod
     def get_eq_profile(title: str = "", artist: str = "") -> tuple[str, list[str]]:
         mood = YouTube.detect_mood(f"{title} {artist}".strip())
-        profiles: dict[str, list[str]] = {
-            "sad": [
-                "equalizer=f=85:width_type=o:width=1.4:g=1.5",
-                "equalizer=f=2400:width_type=o:width=1.5:g=1.6",
-                "equalizer=f=9000:width_type=s:width=1.5:g=0.8",
-                "acompressor=threshold=-20dB:ratio=1.8:attack=20:release=180:makeup=1.2",
-                "alimiter=limit=0.95:attack=5:release=50",
-            ],
-            "romantic": [
-                "equalizer=f=95:width_type=o:width=1.4:g=1.6",
-                "equalizer=f=2600:width_type=o:width=1.6:g=1.4",
-                "equalizer=f=10000:width_type=s:width=1.5:g=1.2",
-                "acompressor=threshold=-18dB:ratio=2.0:attack=15:release=150:makeup=1.4",
-                "alimiter=limit=0.95:attack=5:release=50",
-            ],
-            "chill_lofi": [
-                "equalizer=f=105:width_type=o:width=1.5:g=1.8",
-                "equalizer=f=3200:width_type=o:width=1.6:g=-0.8",
-                "equalizer=f=8500:width_type=s:width=1.5:g=0.6",
-                "acompressor=threshold=-19dB:ratio=2.0:attack=20:release=160:makeup=1.2",
-                "alimiter=limit=0.95:attack=5:release=50",
-            ],
-            "party_upbeat": [
-                "equalizer=f=75:width_type=o:width=1.2:g=2.2",
-                "equalizer=f=3000:width_type=o:width=1.5:g=1.3",
-                "equalizer=f=10500:width_type=s:width=1.4:g=1.4",
-                "acompressor=threshold=-16dB:ratio=2.6:attack=10:release=110:makeup=1.8",
-                "alimiter=limit=0.95:attack=5:release=50",
-            ],
-            "neutral": [
-                "equalizer=f=90:width_type=o:width=1.4:g=1.4",
-                "equalizer=f=2800:width_type=o:width=1.6:g=1.2",
-                "equalizer=f=9500:width_type=s:width=1.5:g=1.0",
-                "acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140:makeup=1.5",
-                "alimiter=limit=0.95:attack=5:release=50",
-            ],
+        spotify_pure_chain = (
+            "highpass=f=28",
+            "loudnorm=I=-14:TP=-1.0:LRA=11",
+            "alimiter=limit=0.891:attack=5:release=50",
+        )
+        profiles: dict[str, tuple[str, ...]] = {
+            "sad": spotify_pure_chain,
+            "romantic": spotify_pure_chain,
+            "chill_lofi": spotify_pure_chain,
+            "party_upbeat": spotify_pure_chain,
+            "neutral": spotify_pure_chain,
         }
-        return mood, list(profiles[mood])
+        return mood, list(profiles.get(mood, spotify_pure_chain))
 
     def _extract_audio_sync(
         self,
@@ -889,11 +864,13 @@ class YouTube:
                 filters = []
                 if config.AUDIO_VIBE_ENHANCE:
                     filters.extend(
-                        f for f in mood_filters if not f.startswith("alimiter=")
+                        f
+                        for f in mood_filters
+                        if not f.startswith(("loudnorm=", "alimiter=", "aresample="))
                     )
                 if config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT:
                     filters.append("loudnorm=I=-14:TP=-1.0:LRA=11")
-                    filters.append("alimiter=limit=0.95:attack=5:release=50")
+                    filters.append("alimiter=limit=0.891:attack=5:release=50")
                     filters.append(f"aresample={config.AUDIO_SAMPLE_RATE}")
                 if filters:
                     base.extend(["-af", ",".join(filters)])

@@ -453,10 +453,11 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn(config.AUDIO_BITRATE, cmd_str)
             self.assertIn("48000", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
+            self.assertIn("highpass=f=28", cmd_str)
             self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
-            self.assertIn("alimiter=", cmd_str)
+            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
-            self.assertIn("equalizer=", cmd_str)
+            self.assertNotIn("equalizer=", cmd_str)
         finally:
             _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
@@ -724,7 +725,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(cfg.VC_IDLE_GRACE, 15)
         self.assertIsInstance(cfg.AUTOPLAY_DEFAULT, bool)
         self.assertGreaterEqual(cfg.AUTOPLAY_MAX_CONSECUTIVE, 1)
-        self.assertEqual(cfg.AUDIO_BITRATE, "256k")
+        self.assertEqual(cfg.AUDIO_BITRATE, "192k")
         self.assertGreaterEqual(cfg.VC_MUTE_LEAVE_SECONDS, 15)
         self.assertGreaterEqual(cfg.ASSISTANT_LEAVE_INACTIVE_SECONDS, 60)
 
@@ -778,7 +779,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         from violetmusic.helpers import _media_cache
 
         fresh_cfg = Config()
-        self.assertEqual(fresh_cfg.AUDIO_BITRATE, "256k")
+        self.assertEqual(fresh_cfg.AUDIO_BITRATE, "192k")
         orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
         cache_dir = self.tmp_path / "compat_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -794,7 +795,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
                 Path(cmd[-1]).write_bytes(b"ftypM4A" + b"0" * 20480)
                 return SimpleNamespace(returncode=0, stderr="")
 
-            with patch.object(config, "AUDIO_BITRATE", "256k"), \
+            with patch.object(config, "AUDIO_BITRATE", "192k"), \
                  patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
                  patch.object(config, "AUDIO_PEAK_PROTECT", True), \
                  patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
@@ -806,13 +807,15 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-c:a aac", cmd_str)
             self.assertIn("-threads 1", cmd_str)
             self.assertIn("-filter_threads 1", cmd_str)
-            self.assertIn("-b:a 256k", cmd_str)
+            self.assertIn("-b:a 192k", cmd_str)
             self.assertIn("-ar 48000", cmd_str)
             self.assertIn("-ac 2", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
+            self.assertIn("highpass=f=28", cmd_str)
             self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
-            self.assertIn("alimiter=limit=0.95:attack=5:release=50", cmd_str)
+            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertNotIn("equalizer=", cmd_str)
 
             # Backwards compatibility: .opus fallback when .m4a absent, .m4a preferred when both exist
             opus_old = cache_dir / "compat00001.opus"
@@ -1030,7 +1033,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
                 Path(cmd[-1]).write_bytes(b"ftypM4A" + b"f" * 20000)
                 return SimpleNamespace(returncode=0, stderr="")
 
-            with patch.object(config, "AUDIO_BITRATE", "256k"), \
+            with patch.object(config, "AUDIO_BITRATE", "192k"), \
                  patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
                  patch.object(config, "AUDIO_PEAK_PROTECT", True), \
                  patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
@@ -1042,9 +1045,10 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-threads 1", cmd_str)
             self.assertIn("-filter_threads 1", cmd_str)
             self.assertIn("-c:a aac", cmd_str)
-            self.assertIn("-b:a 256k", cmd_str)
+            self.assertIn("-b:a 192k", cmd_str)
+            self.assertIn("highpass=f=28", cmd_str)
             self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
-            self.assertIn("alimiter=", cmd_str)
+            self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
         finally:
             _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
