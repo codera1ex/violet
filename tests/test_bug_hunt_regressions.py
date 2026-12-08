@@ -7,13 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import tests.test_tg_cloud_cache  # noqa: F401
 import tests.test_priority_and_dedicate  # noqa: F401
 
-from pyrogram import enums
+from pyrogram import enums, errors as pyro_errors
 from pytgcalls import exceptions as pytg_exceptions
 from violetmusic import config, db, queue
 from violetmusic.core.calls import TgCall
 from violetmusic.core.youtube import YouTube
 from violetmusic.helpers import Track
 from violetmusic.plugins.dedicate import _ensure_assistant_in_chat
+from violetmusic.plugins import fsub
 
 
 class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
@@ -112,6 +113,37 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(ok)
         m.reply_text.assert_awaited_once()
+
+    async def test_dedicate_ensure_assistant_allows_user_already_participant(self):
+        chat_id = -100333444556
+        m = SimpleNamespace(
+            chat=SimpleNamespace(id=chat_id, username="testgroup"),
+            lang={"play_banned": "banned", "admin_required": "need admin"},
+            reply_text=AsyncMock(),
+        )
+        fake_client = SimpleNamespace(
+            id=999,
+            mention="@ub",
+            username="ub",
+            join_chat=AsyncMock(side_effect=pyro_errors.UserAlreadyParticipant()),
+            resolve_peer=AsyncMock(),
+        )
+        with patch("violetmusic.plugins.dedicate.db.get_client", new_callable=AsyncMock, return_value=fake_client), \
+             patch("violetmusic.plugins.dedicate.app.get_chat_member", new_callable=AsyncMock, side_effect=RuntimeError("UserNotParticipant"), create=True):
+            ok = await _ensure_assistant_in_chat(m)
+
+        self.assertTrue(ok)
+        m.reply_text.assert_not_awaited()
+
+    async def test_fsub_chat_admin_required_cools_down_and_fails_open(self):
+        fsub._fsub_uncheckable_until.clear()
+        with patch("violetmusic.plugins.fsub.app.get_chat_member", new_callable=AsyncMock, side_effect=pyro_errors.ChatAdminRequired(), create=True) as mock_gcm:
+            res1 = await fsub._is_subscribed("heysticky", 12345)
+            res2 = await fsub._is_subscribed("heysticky", 67890)
+
+        self.assertTrue(res1)
+        self.assertTrue(res2)
+        self.assertEqual(mock_gcm.await_count, 1)
 
 
 if __name__ == "__main__":

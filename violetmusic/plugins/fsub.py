@@ -3,6 +3,7 @@
 
 
 import re
+import time
 from urllib.parse import urlparse
 
 from pyrogram import StopPropagation, enums, errors, filters, types
@@ -53,8 +54,14 @@ async def _resolve_channel_url(channel: str) -> str:
         return config.SUPPORT_CHANNEL or "https://t.me/heysticky"
 
 
+_fsub_uncheckable_until: dict[str, float] = {}
+
+
 async def _is_subscribed(channel: str, user_id: int) -> bool:
     target = _parse_channel_target(channel)
+    key = str(target).lower()
+    if time.monotonic() < _fsub_uncheckable_until.get(key, 0.0):
+        return True
     try:
         member = await app.get_chat_member(target, user_id)
     except errors.UserNotParticipant:
@@ -66,7 +73,8 @@ async def _is_subscribed(channel: str, user_id: int) -> bool:
         errors.UsernameNotOccupied,
         errors.UsernameInvalid,
     ) as ex:
-        logger.warning("Force-join check failed for %s: %s", target, ex)
+        _fsub_uncheckable_until[key] = time.monotonic() + 600.0
+        logger.warning("Force-join check failed for %s (cooling down 600s): %s", target, ex)
         return True
     except Exception as ex:
         logger.warning("Unexpected force-join error for %s: %s", target, ex)
@@ -173,6 +181,7 @@ async def _fsub_cmd(_, m: types.Message):
     arg = m.command[1].strip()
     lower = arg.lower()
     if lower in ("on", "enable", "true", "1"):
+        _fsub_uncheckable_until.clear()
         await db.set_fsub_enabled(True)
         _, channel = await db.get_fsub_config()
         url = await _resolve_channel_url(channel)
@@ -190,6 +199,7 @@ async def _fsub_cmd(_, m: types.Message):
             "Invalid channel. Pass <code>@username</code>, <code>https://t.me/username</code>, or a <code>-100...</code> chat ID."
         )
 
+    _fsub_uncheckable_until.clear()
     await db.set_fsub_channel(normalized)
     url = await _resolve_channel_url(normalized)
     await m.reply_text(
