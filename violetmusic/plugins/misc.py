@@ -197,7 +197,7 @@ async def vc_watcher(sleep: int = 10, grace_period: int | None = None):
 
 if getattr(config, "AUTO_END", True):
     tasks.append(asyncio.create_task(vc_watcher()))
-if config.AUTO_LEAVE:
+if getattr(config, "AUTO_LEAVE", True):
     tasks.append(asyncio.create_task(auto_leave()))
 tasks.append(asyncio.create_task(track_time()))
 tasks.append(asyncio.create_task(update_timer()))
