@@ -384,7 +384,7 @@ async def _admin_callbacks(_, query: types.CallbackQuery):
             f"• <b>Served Groups:</b> {len(chats)}\n"
             f"• <b>Served DM Users:</b> {len(users)}\n"
             f"• <b>Active VCs:</b> {len(db.active_calls)}\n"
-            f"• <b>Audio Cache:</b> {sys_info['opus_count']} .opus ({sys_info['cache_mb']:.2f} MB)\n"
+            f"• <b>Local Disk Cache:</b> {sys_info['opus_count']} tracks ({sys_info['cache_mb']:.2f} MB)\n"
             f"• <b>SQLite DB:</b> {sys_info['db_mb']:.2f} MB\n"
             f"• <b>Uptime:</b> <code>{_fmt_uptime(int(time.time() - boot))}</code>\n"
             f"• <b>CPU / RAM:</b> {sys_info['cpu_pct']:.1f}% / {sys_info['ram_pct']:.1f}%"
@@ -557,8 +557,8 @@ async def _admin_callbacks(_, query: types.CallbackQuery):
         note = ""
         if action == "admin_cache_purge":
             purged = await purge_expired_media_cache()
-            await utils.safe_answer_callback(query, f"Cleaned {purged} expired entry(s)")
-            note = f"\n\n✅ Cleaned <b>{purged}</b> expired/orphan cache item(s)."
+            await utils.safe_answer_callback(query, f"Cleaned {purged} stale disk entry(s)")
+            note = f"\n\n✅ Cleaned <b>{purged}</b> stale local disk item(s)."
         elif action == "admin_cache_ckpt":
             await db.wal_checkpoint()
             await utils.safe_answer_callback(query, "SQLite WAL checkpoint complete")
@@ -571,7 +571,7 @@ async def _admin_callbacks(_, query: types.CallbackQuery):
         markup = types.InlineKeyboardMarkup(
             [
                 [
-                    ikb(text=utils.to_sans("Clean 7d Expired"), callback_data="admin_cache_purge"),
+                    ikb(text=utils.to_sans("Purge Stale Disk"), callback_data="admin_cache_purge"),
                     ikb(text=utils.to_sans("SQLite Checkpoint"), callback_data="admin_cache_ckpt"),
                 ],
                 [ikb(text=utils.to_sans("Back"), callback_data="admin_home"), ikb(text=utils.to_sans("Close"), callback_data="admin_close")],
@@ -579,8 +579,9 @@ async def _admin_callbacks(_, query: types.CallbackQuery):
         )
         return await utils.safe_edit_message(
             query.message,
-            "🗄 <b>Cache &amp; SQLite DB</b>\n\n"
-            f"• <b>Audio Cache:</b> {sys_info['opus_count']} .opus ({sys_info['cache_mb']:.2f} MB)\n"
+            "🗄 <b>Cloud &amp; Disk Cache</b>\n\n"
+            "• <b>Cloud Storage:</b> Permanent Telegram Cloud Cache\n"
+            f"• <b>Local Disk Cache:</b> {sys_info['opus_count']} tracks ({sys_info['cache_mb']:.2f} MB)\n"
             f"• <b>SQLite DB:</b> {sys_info['db_mb']:.2f} MB (<code>WAL</code>){note}",
             reply_markup=markup,
         )

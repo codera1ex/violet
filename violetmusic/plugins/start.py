@@ -50,10 +50,10 @@ HELP_TEXTS: dict[str, str] = {
     "audio": (
         '<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Audio &amp; Queue Engine</b>\n\n'
         "<blockquote>"
-        "• <b>Format:</b> 48 kHz Stereo Opus ({bitrate})\n"
-        "• <b>Cache:</b> 7-day local Opus reuse\n"
-        "• <b>Prefetch:</b> Lookahead=2 background prep\n"
-        "• <b>Auto-Leave:</b> 120s idle/empty VC cleanup"
+        "• <b>Format:</b> Studio Audio — 48 kHz Stereo AAC ({bitrate})\n"
+        "• <b>Mastering:</b> -14 LUFS · Adaptive EQ · Anti-Clip Limiter\n"
+        "• <b>Cloud Cache:</b> Permanent Telegram Cloud Storage\n"
+        "• <b>Playback:</b> Lag-Free VC · Lookahead=2 · Auto-Leave"
         "</blockquote>"
     ),
 }
@@ -63,14 +63,14 @@ def build_start_caption(user_name: str, private: bool) -> str:
     if private:
         return (
             f'<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>{app.name}</b>\n\n'
-            f"<blockquote>Hey {user_name}, stream crisp 48 kHz Opus music in Telegram Voice Chats "
-            "with 7-day caching and zero-lag queue transitions.</blockquote>\n\n"
+            f"<blockquote>Hey {user_name}, stream <b>Studio Audio (48 kHz / {config.AUDIO_BITRATE} AAC)</b> "
+            "in Telegram Voice Chats with <b>Permanent Cloud Cache</b> and smooth, lag-free playback.</blockquote>\n\n"
             "Tap a button below to add me to a group or browse commands."
         )
     return (
         f'<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b>{app.name}</b>\n\n'
-        "<blockquote>Ready to stream in this group's Voice Chat.\n"
-        "Use <code>/play &lt;song or link&gt;</code> to start.</blockquote>"
+        "<blockquote>Ready to stream <b>Studio Audio</b> in this group's Voice Chat.\n"
+        "Use <code>/play &lt;song or link&gt;</code> to get started.</blockquote>"
     )
 
 

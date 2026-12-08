@@ -121,7 +121,8 @@ async def _cacheinfo(_, m: types.Message):
     text = (
         "🛠 <b>Violet Music — Cache &amp; System Health</b>\n\n"
         "<blockquote>"
-        f"🎧 <b>Audio Cache:</b> {info['opus_count']} .opus ({info['cache_mb']:.2f} MB)\n"
+        f"☁️ <b>Cloud Cache:</b> Permanent Telegram Storage\n"
+        f"🎧 <b>Local Disk Cache:</b> {info['opus_count']} tracks ({info['cache_mb']:.2f} MB)\n"
         f"🗄 <b>SQLite DB:</b> {info['db_mb']:.2f} MB (<code>{info['journal_mode']}</code>)\n"
         f"💾 <b>Disk Free:</b> {info['disk_free_gb']:.2f} / {info['disk_total_gb']:.2f} GB\n"
         f"🧠 <b>RAM Used:</b> {info['ram_used_gb']:.2f} / {info['ram_total_gb']:.2f} GB\n"

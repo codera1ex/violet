@@ -835,7 +835,7 @@ class TgCall(PyTgCalls):
                     '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b><u>Now Playing</u></b>\n\n'
                     f'<tg-emoji emoji-id="5352809547619773282">▶</tg-emoji> <b>Title:</b> {_title_html}\n'
                     f'<tg-emoji emoji-id="5422649048436675690">⏱</tg-emoji> <b>Duration:</b> {html.escape(str(media.duration or "00:00"))} min\n'
-                    f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Vibe:</b> {_mood_labels.get(_mood, "Balanced")}\n'
+                    f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Vibe:</b> {_mood_labels.get(_mood, "Balanced")} · <i>Studio Audio</i>\n'
                     f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {_safe_user}'
                     f"{_ded_line}"
                     "</blockquote>"

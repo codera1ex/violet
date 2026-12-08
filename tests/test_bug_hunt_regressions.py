@@ -809,6 +809,29 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         finally:
             _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
+    async def test_ui_copy_has_no_7day_references_and_formats_cleanly(self):
+        from violetmusic import app
+        from violetmusic.plugins import start as start_plugin
+
+        orig_name = getattr(app, "name", None)
+        app.name = "Violet Music"
+        try:
+            for tab in start_plugin.HELP_TEXTS:
+                rendered = start_plugin.build_help_caption(tab)
+                self.assertNotIn("7-day", rendered.lower())
+                self.assertNotIn("7 day", rendered.lower())
+            self.assertIn("Permanent Telegram Cloud Storage", start_plugin.build_help_caption("audio"))
+            pm_start = start_plugin.build_start_caption("Tester", private=True)
+            gp_start = start_plugin.build_start_caption("Tester", private=False)
+            self.assertNotIn("7-day", pm_start.lower())
+            self.assertIn("Permanent Cloud Cache", pm_start)
+            self.assertIn("Studio Audio", gp_start)
+        finally:
+            if orig_name is None and hasattr(app, "name"):
+                delattr(app, "name")
+            elif orig_name is not None:
+                app.name = orig_name
+
 
 if __name__ == "__main__":
     unittest.main()
