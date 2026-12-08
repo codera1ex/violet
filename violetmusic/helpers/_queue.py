@@ -67,7 +67,7 @@ class Queue:
 
     def clear(self, chat_id: int) -> None:
         """Clear the entire queue."""
-        self.queues[chat_id].clear()
+        self.queues.pop(chat_id, None)
 
     def shuffle(self, chat_id: int) -> int:
         """Shuffle upcoming items in-place while preserving the currently playing track."""

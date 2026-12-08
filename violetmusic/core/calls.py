@@ -78,7 +78,28 @@ class TgCall(PyTgCalls):
             resolved = str(Path(file_path).resolve())
         except OSError:
             resolved = str(file_path)
-        return self._active_playback_files.get(resolved, 0) > 0
+        if self._active_playback_files.get(resolved, 0) > 0:
+            return True
+        for staged in list(self._staged_autoplay.values()):
+            sp = getattr(staged, "file_path", None)
+            if sp and not sp.startswith(("http://", "https://")):
+                try:
+                    if str(Path(sp).resolve()) == resolved:
+                        return True
+                except OSError:
+                    if sp == str(file_path):
+                        return True
+        for q in list(queue.queues.values()):
+            for item in list(q):
+                ip = getattr(item, "file_path", None)
+                if ip and not ip.startswith(("http://", "https://")):
+                    try:
+                        if str(Path(ip).resolve()) == resolved:
+                            return True
+                    except OSError:
+                        if ip == str(file_path):
+                            return True
+        return False
 
     def get_vc_join_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._vc_join_locks.get(chat_id)
@@ -291,6 +312,10 @@ class TgCall(PyTgCalls):
         self._skip_votes.pop(chat_id, None)
         self._assistant_vc_connected.discard(chat_id)
         self._release_playback_file(chat_id)
+        self._chat_generation.pop(chat_id, None)
+        vc_lock = self._vc_join_locks.get(chat_id)
+        if vc_lock is not None and not vc_lock.locked():
+            self._vc_join_locks.pop(chat_id, None)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
 

@@ -379,6 +379,47 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             await yt_inst.save_cookies(["https://batbin.me/abc123"])
         self.assertIsNone(yt_inst.get_cookies())
 
+    async def test_hot_disk_reaper_preserves_staged_autoplay_file(self):
+        import os
+        import time
+        from violetmusic import anon
+        from violetmusic.helpers import _media_cache
+
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "cache_audio_p5"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        vid = "stagedKeep1"
+        staged_opus = cache_dir / f"{vid}.opus"
+        staged_opus.write_bytes(b"OggS" + b"x" * 20000)
+        old_ts = time.time() - 2000
+        os.utime(staged_opus, (old_ts, old_ts))
+
+        await db.save_tg_cached_audio(vid, "FID_STAGED", -1001, 1)
+        anon._staged_autoplay[-100888] = Track(id=vid, title="Staged", file_path=str(staged_opus))
+        try:
+            removed = await _media_cache.purge_hot_disk_cache(hot_ttl_seconds=900, orphan_ttl_seconds=1800)
+            self.assertEqual(removed, 0)
+            self.assertTrue(staged_opus.is_file())
+        finally:
+            anon._staged_autoplay.pop(-100888, None)
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+    async def test_stop_and_queue_clear_evict_per_chat_state(self):
+        chat_id = -100666555444
+        calls = TgCall()
+        _ = calls.get_vc_join_lock(chat_id)
+        calls.bump_generation(chat_id)
+        queue.add(chat_id, Track(id="stopVid0001", title="Stop Track"))
+
+        fake_client = SimpleNamespace(leave_call=AsyncMock())
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client):
+            await calls.stop(chat_id)
+
+        self.assertNotIn(chat_id, queue.queues)
+        self.assertNotIn(chat_id, calls._vc_join_locks)
+        self.assertNotIn(chat_id, calls._chat_generation)
+
 
 if __name__ == "__main__":
     unittest.main()
