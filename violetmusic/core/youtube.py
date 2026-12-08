@@ -1332,7 +1332,8 @@ class YouTube:
                 final_path = source_path
 
         if final_path:
-            self.set_upload_state(video_id, "DOWNLOADED")
+            if not self.is_upload_active(video_id):
+                self.set_upload_state(video_id, "DOWNLOADED")
             await put_cached_audio(
                 f"{video_id}:audio",
                 video_id,
@@ -1352,9 +1353,9 @@ class YouTube:
         t_fin = metrics["t_finished"] or t_end
         ydl_init_ms = metrics["ydl_init_ms"]
         extract_info_ms = metrics["extract_info_ms"]
-        if extract_info_ms > 0:
-            record_metric("cold_extract_ms", extract_info_ms)
         first_hook_ms = max(0.0, (t_first - t_hook_init) * 1000.0)
+        if first_hook_ms > 0:
+            record_metric("cold_extract_ms", first_hook_ms)
         download_ms = max(0.0, (t_fin - t_first) * 1000.0)
         postprocess_ms = max(0.0, (t_end - t_fin) * 1000.0)
         try:

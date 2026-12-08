@@ -89,6 +89,8 @@ async def get_valid_cached_audio(cache_key: str) -> str | None:
     valid_file, _ = await asyncio.to_thread(_file_valid_sync, file_path)
 
     if expired or not valid_file:
+        if not expired and not valid_file and row.get("tg_file_id"):
+            return None
         if file_path:
             await asyncio.to_thread(_safe_remove_sync, file_path)
         try:
@@ -223,12 +225,15 @@ async def purge_expired_media_cache() -> int:
         if not CACHE_AUDIO_DIR.is_dir():
             return 0
         protected = _protected_db_names()
+        now_ts = time.time()
         for entry in CACHE_AUDIO_DIR.iterdir():
             if entry.name in protected:
                 continue
             try:
                 resolved = str(entry.resolve())
                 if entry.is_file() and resolved not in active_paths:
+                    if (now_ts - entry.stat().st_mtime) < 1800:
+                        continue
                     if anon.is_file_in_use(entry) or yt.is_path_upload_active(entry):
                         continue
                     if _safe_remove_sync(entry):

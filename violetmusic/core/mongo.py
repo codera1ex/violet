@@ -735,7 +735,7 @@ class Database:
             conn.commit()
 
         try:
-            await self._run(_q, video_id, time.time())
+            await self._run(_q, video_id, time())
         except Exception as ex:
             logger.debug("touch_tg_cached_audio failed for %s: %s", video_id, ex)
 
@@ -853,7 +853,7 @@ class Database:
             t: str,
             dur: int,
         ):
-            now = time.time()
+            now = time()
             cache_key = f"{vid}:audio"
             conn.execute("BEGIN IMMEDIATE")
             try:
