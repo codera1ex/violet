@@ -702,10 +702,10 @@ class TgCall(PyTgCalls):
             else:
                 ff_parts.append("-probesize 65536 -analyzeduration 250000")
             quality_name = str(
-                getattr(config, "VC_AUDIO_QUALITY", "STUDIO") or "STUDIO"
+                getattr(config, "VC_AUDIO_QUALITY", "HIGH") or "HIGH"
             ).strip().upper()
             audio_quality = getattr(
-                types.AudioQuality, quality_name, types.AudioQuality.STUDIO
+                types.AudioQuality, quality_name, types.AudioQuality.HIGH
             )
             return types.MediaStream(
                 media_path=path,

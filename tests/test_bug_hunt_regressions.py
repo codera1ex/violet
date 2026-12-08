@@ -684,8 +684,8 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         import violetmusic.core.calls as calls_mod
 
         src = inspect.getsource(calls_mod.TgCall.play_media)
-        self.assertIn("types.AudioQuality.STUDIO", src)
-        self.assertNotIn("types.AudioQuality.HIGH", src)
+        self.assertIn("types.AudioQuality.HIGH", src)
+        self.assertIn("VC_AUDIO_QUALITY", src)
 
     async def test_eq_profiles_all_end_with_alimiter(self):
         samples = [
@@ -836,14 +836,22 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
     async def test_vc_audio_quality_config_and_lean_disk_stream_params(self):
         import inspect
+        from pyrogram import types as pyro_types
+        from pytgcalls import types as pytg_types
         from config import Config
         import violetmusic.core.calls as calls_mod
 
         fresh_cfg = Config()
-        self.assertEqual(fresh_cfg.VC_AUDIO_QUALITY, "STUDIO")
+        self.assertEqual(fresh_cfg.VC_AUDIO_QUALITY, "HIGH")
         src = inspect.getsource(calls_mod.TgCall.play_media)
         self.assertIn("VC_AUDIO_QUALITY", src)
+        self.assertIn("types.AudioQuality.HIGH", src)
         self.assertIn("-probesize 65536 -analyzeduration 250000", src)
+        self.assertIs(getattr(pytg_types.AudioQuality, fresh_cfg.VC_AUDIO_QUALITY), pytg_types.AudioQuality.HIGH)
+        self.assertIs(getattr(pytg_types.AudioQuality, "STUDIO"), pytg_types.AudioQuality.STUDIO)
+        self.assertIs(getattr(pytg_types.AudioQuality, "MEDIUM"), pytg_types.AudioQuality.MEDIUM)
+        self.assertIs(getattr(pytg_types.AudioQuality, "INVALID", pytg_types.AudioQuality.HIGH), pytg_types.AudioQuality.HIGH)
+        _ = pyro_types
 
 
 if __name__ == "__main__":

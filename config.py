@@ -36,9 +36,9 @@ class Config:
         self.AUDIO_CHANNELS = 2 if int(getenv("AUDIO_CHANNELS", 2)) >= 2 else 1
         self.AUDIO_VIBE_ENHANCE: bool = getenv("AUDIO_VIBE_ENHANCE", "True").lower() == "true"
         self.AUDIO_PEAK_PROTECT: bool = getenv("AUDIO_PEAK_PROTECT", "True").lower() == "true"
-        raw_vc_quality = getenv("VC_AUDIO_QUALITY", "STUDIO").strip().upper()
+        raw_vc_quality = getenv("VC_AUDIO_QUALITY", "HIGH").strip().upper()
         self.VC_AUDIO_QUALITY = (
-            raw_vc_quality if raw_vc_quality in ("STUDIO", "HIGH", "MEDIUM") else "STUDIO"
+            raw_vc_quality if raw_vc_quality in ("STUDIO", "HIGH", "MEDIUM") else "HIGH"
         )
 
         self.LOGGER_ID = int(getenv("LOGGER_ID", 0))
