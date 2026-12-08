@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 INTERACTIVE_RESOLVE_SEM = asyncio.Semaphore(2)
 PREFETCH_RESOLVE_SEM = asyncio.Semaphore(1)
+FFMPEG_TRANS_SEM = asyncio.Semaphore(2)
 
 _tracked_tasks: set[asyncio.Task] = set()
 _loop_monitor_task: asyncio.Task | None = None

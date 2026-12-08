@@ -20,6 +20,7 @@ from py_yt import Playlist, VideosSearch
 
 from violetmusic import config, logger
 from violetmusic.core.perf import (
+    FFMPEG_TRANS_SEM,
     INTERACTIVE_RESOLVE_SEM,
     PREFETCH_RESOLVE_SEM,
     dec_ffmpeg,
@@ -337,7 +338,7 @@ class YouTube:
                         return None
 
             try:
-                rd_info = await asyncio.wait_for(asyncio.to_thread(_fetch_rd), timeout=2.5)
+                rd_info = await asyncio.wait_for(asyncio.to_thread(_fetch_rd), timeout=3.5)
             except asyncio.TimeoutError:
                 rd_info = None
             for idx, entry in enumerate((rd_info or {}).get("entries") or []):
@@ -398,7 +399,7 @@ class YouTube:
                             *[_run_search(q) for q in queries[:2]],
                             return_exceptions=True,
                         ),
-                        timeout=2.5,
+                        timeout=3.5,
                     )
                 except asyncio.TimeoutError:
                     batch_results = []
@@ -677,7 +678,12 @@ class YouTube:
                     pass
             if extracted_ok:
                 try:
-                    if Path(source_path).resolve().parent != CACHE_AUDIO_DIR.resolve():
+                    from violetmusic import anon
+
+                    if (
+                        Path(source_path).resolve() != out_path.resolve()
+                        and not anon.is_file_in_use(source_path)
+                    ):
                         os.remove(source_path)
                 except OSError:
                     pass
@@ -692,11 +698,13 @@ class YouTube:
     ) -> str | None:
         task = self._inflight_extractions.get(video_id)
         if task is None or task.done():
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    self._extract_audio_sync, source_path, video_id, title, artist
-                )
-            )
+            async def _run_extract() -> str | None:
+                async with FFMPEG_TRANS_SEM:
+                    return await asyncio.to_thread(
+                        self._extract_audio_sync, source_path, video_id, title, artist
+                    )
+
+            task = asyncio.create_task(_run_extract())
             self._inflight_extractions[video_id] = task
             task.add_done_callback(
                 lambda done_task, vid=video_id: (
@@ -1313,15 +1321,36 @@ class YouTube:
         if not source_path or video:
             return source_path
 
-        in_cache_dir = False
-        try:
-            in_cache_dir = Path(source_path).resolve().parent == CACHE_AUDIO_DIR.resolve()
-        except OSError:
-            pass
-
+        progressive_started = bool(ready_event is not None and ready_event.is_set())
         final_path: str | None = None
-        if in_cache_dir and os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
+        if progressive_started and os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
+            # Progressive playback is actively reading source_path; transcode to 192k EQ .opus in background for TG/cache
             final_path = source_path
+
+            async def _bg_eq_and_upload() -> None:
+                try:
+                    eq_path = await self._extract_audio(
+                        source_path, video_id, title=title, artist=artist
+                    )
+                    target = eq_path if (eq_path and os.path.isfile(eq_path) and os.path.getsize(eq_path) > 0) else source_path
+                    await put_cached_audio(
+                        f"{video_id}:audio",
+                        video_id,
+                        target,
+                        ttl_days=config.CACHE_TTL_DAYS,
+                    )
+                    self.schedule_tg_upload(
+                        video_id=video_id,
+                        file_path=target,
+                        title=title,
+                        duration=duration,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as ex:
+                    logger.debug("bg_eq_and_upload failed for %s: %s", video_id, sanitize_error(ex))
+
+            spawn_tracked_task(_bg_eq_and_upload(), name=f"eq_upload:{video_id}")
         else:
             extracted = await self._extract_audio(
                 source_path, video_id, title=title, artist=artist
@@ -1334,18 +1363,19 @@ class YouTube:
         if final_path:
             if not self.is_upload_active(video_id):
                 self.set_upload_state(video_id, "DOWNLOADED")
-            await put_cached_audio(
-                f"{video_id}:audio",
-                video_id,
-                final_path,
-                ttl_days=config.CACHE_TTL_DAYS,
-            )
-            self.schedule_tg_upload(
-                video_id=video_id,
-                file_path=final_path,
-                title=title,
-                duration=duration,
-            )
+            if not progressive_started:
+                await put_cached_audio(
+                    f"{video_id}:audio",
+                    video_id,
+                    final_path,
+                    ttl_days=config.CACHE_TTL_DAYS,
+                )
+                self.schedule_tg_upload(
+                    video_id=video_id,
+                    file_path=final_path,
+                    title=title,
+                    duration=duration,
+                )
 
         t_end = time.perf_counter()
         t_first = metrics["t_first_dl"] or metrics["t_finished"] or t_end

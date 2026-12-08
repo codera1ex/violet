@@ -588,9 +588,30 @@ class TgCall(PyTgCalls):
             client = await db.get_assistant(chat_id)
             ub = await db.get_client(chat_id)
             participants = await client.get_participants(chat_id)
+            if not participants:
+                logger.info(
+                    "Autoplay listener check in chat=%s returned empty participants; assuming active",
+                    chat_id,
+                )
+                return True
             ub_id = getattr(ub, "id", None)
-            return any(getattr(p, "user_id", None) != ub_id for p in participants)
-        except Exception:
+            has_human = any(
+                (getattr(p, "user_id", None) or getattr(getattr(p, "peer", None), "user_id", None)) != ub_id
+                for p in participants
+            )
+            if not has_human:
+                logger.info(
+                    "Autoplay skipped in chat=%s: no human listeners in VC (participants=%d)",
+                    chat_id,
+                    len(participants),
+                )
+            return has_human
+        except Exception as ex:
+            logger.debug(
+                "Autoplay listener check error in chat=%s (%s); assuming active",
+                chat_id,
+                sanitize_error(ex),
+            )
             return True
 
     async def _try_autoplay(self, chat_id: int, last_media: Media | Track) -> bool:
@@ -617,6 +638,12 @@ class TgCall(PyTgCalls):
                 video=last_media.video,
             )
         if not next_track:
+            logger.info(
+                "Autoplay skipped in chat=%s: search_related found no candidate for %r (%s)",
+                chat_id,
+                last_media.title,
+                last_media.id,
+            )
             return False
 
         logger.info(
@@ -631,11 +658,17 @@ class TgCall(PyTgCalls):
 
         msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
         if not msg:
+            logger.warning("Autoplay aborted in chat=%s: failed to send status message", chat_id)
             queue.clear(chat_id)
             return False
 
         next_track.file_path = await self.resolve_playable_path(next_track)
         if not next_track.file_path:
+            logger.warning(
+                "Autoplay failed in chat=%s: resolve_playable_path returned None for %s",
+                chat_id,
+                next_track.id,
+            )
             await utils.safe_edit_message(msg, "✨ Autoplay couldn't load a track.")
             queue.clear(chat_id)
             return False
@@ -669,12 +702,13 @@ class TgCall(PyTgCalls):
             self.cleanup_file(finished.file_path)
 
         if not media:
+            autoplay_on = await db.get_autoplay(chat_id)
             if (
                 allow_autoplay
                 and finished
                 and finished.id
                 and finished.title
-                and await db.get_autoplay(chat_id)
+                and autoplay_on
                 and self._consecutive_autoplay[chat_id] < config.AUTOPLAY_MAX_CONSECUTIVE
             ):
                 try:
@@ -682,7 +716,17 @@ class TgCall(PyTgCalls):
                         record_metric("transition_ms", (time.perf_counter() - t_tr) * 1000.0)
                         return
                 except Exception as ex:
-                    logger.debug("Autoplay failed in %s: %s", chat_id, sanitize_error(ex))
+                    logger.warning("Autoplay failed in chat=%s: %s", chat_id, sanitize_error(ex))
+            elif autoplay_on:
+                logger.info(
+                    "Autoplay not triggered in chat=%s (allow=%s finished=%s id=%s consec=%d/%d)",
+                    chat_id,
+                    allow_autoplay,
+                    bool(finished),
+                    getattr(finished, "id", None),
+                    self._consecutive_autoplay[chat_id],
+                    config.AUTOPLAY_MAX_CONSECUTIVE,
+                )
             self._skip_votes.pop(chat_id, None)
             await db.remove_call(chat_id)
             await db.set_loop(chat_id, 0)
@@ -732,9 +776,19 @@ class TgCall(PyTgCalls):
         @client.on_update()
         async def update_handler(_, update: types.Update) -> None:
             if isinstance(update, types.StreamEnded):
-                if update.stream_type == types.StreamEnded.Type.AUDIO:
-                    async with utils.get_chat_lock(update.chat_id):
-                        await self.play_next(update.chat_id)
+                if update.stream_type in (
+                    types.StreamEnded.Type.AUDIO,
+                    getattr(types.StreamEnded.Type, "VIDEO", types.StreamEnded.Type.AUDIO),
+                ):
+                    try:
+                        async with utils.get_chat_lock(update.chat_id):
+                            await self.play_next(update.chat_id)
+                    except Exception as ex:
+                        logger.warning(
+                            "StreamEnded play_next error in chat=%s: %s",
+                            update.chat_id,
+                            sanitize_error(ex),
+                        )
             elif isinstance(update, types.ChatUpdate):
                 if update.status in [
                     types.ChatUpdate.Status.KICKED,

@@ -30,3 +30,13 @@
 [08-Dec-26 10:30:44 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
 [08-Dec-26 10:30:45 - WARNING] - violetmusic: save_tg_cached_audio failed for rollback001: disk I/O error
 [08-Dec-26 10:30:45 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
+[08-Dec-26 11:47:31 - INFO] - violetmusic: Cache directories updated.
+[08-Dec-26 11:47:31 - INFO] - violetmusic: Loaded languages: ar, de, en, es, fr, hi, ja, my, pa, pt, ru, tr, zh
+[08-Dec-26 11:47:31 - INFO] - violetmusic: resolve_playable_path tg_cache_hit (dQw4w9WgXcQ) in 28ms
+[08-Dec-26 11:47:31 - INFO] - violetmusic: resolve_playable_path disk_dl (missVid1234) in 24ms
+[08-Dec-26 11:47:31 - INFO] - violetmusic: resolve_playable_path disk_dl (badFileId01) in 34ms
+[08-Dec-26 11:47:31 - INFO] - violetmusic: tg_cloud_upload ok id=uploadOk001 msg_id=777
+[08-Dec-26 11:47:32 - INFO] - violetmusic: tg_cloud_upload ok id=floodWait01 msg_id=888
+[08-Dec-26 11:47:32 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
+[08-Dec-26 11:47:32 - WARNING] - violetmusic: save_tg_cached_audio failed for rollback001: disk I/O error
+[08-Dec-26 11:47:32 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
