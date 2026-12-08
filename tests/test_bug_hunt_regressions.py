@@ -516,6 +516,78 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await wrapped_admin(None, no_chat_update))
             self.assertFalse(await wrapped_vc(None, no_chat_update))
 
+    async def test_play_media_stops_on_fatal_assistant_or_permission_errors(self):
+        class UserBannedInChannel(Exception):
+            pass
+
+        chat_id = -100777333001
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        opus_file = self.tmp_path / "fatal.opus"
+        opus_file.write_bytes(b"OggS" + b"0" * 16000)
+        track = Track(id="fatalVid001", title="Fatal Test", file_path=str(opus_file))
+        queue.add(chat_id, track)
+
+        calls = TgCall()
+        fake_msg = SimpleNamespace(id=505)
+        fake_client = SimpleNamespace(play=AsyncMock(side_effect=UserBannedInChannel()))
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client), \
+             patch.object(calls, "play_next", new_callable=AsyncMock) as mock_next, \
+             patch.object(calls, "stop", new_callable=AsyncMock) as mock_stop, \
+             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock):
+            await calls.play_media(chat_id, fake_msg, track)
+
+        mock_stop.assert_awaited_once_with(chat_id)
+        mock_next.assert_not_awaited()
+
+    async def test_tgcall_history_is_bounded_for_long_run(self):
+        calls = TgCall()
+        for i in range(600):
+            calls._record_history(-100000 - i, f"vid_{i:04d}", f"Title {i}")
+        self.assertLessEqual(len(calls._history), 512)
+        self.assertLessEqual(len(calls._title_history), 512)
+
+    async def test_graceful_stop_closes_db_even_if_task_or_client_errors(self):
+        import asyncio
+        import violetmusic
+
+        async def _boom_task():
+            raise RuntimeError("bg task failed")
+
+        bad_task = asyncio.create_task(_boom_task())
+        await asyncio.sleep(0)
+        orig_tasks = list(violetmusic.tasks)
+        violetmusic.tasks.clear()
+        violetmusic.tasks.append(bad_task)
+        try:
+            with patch.object(violetmusic.anon, "stop_all", new_callable=AsyncMock) as mock_stop_all, \
+                 patch.object(violetmusic.app, "exit", new_callable=AsyncMock, side_effect=RuntimeError("exit fail")), \
+                 patch.object(violetmusic.userbot, "exit", new_callable=AsyncMock), \
+                 patch.object(violetmusic.db, "close", new_callable=AsyncMock) as mock_db_close, \
+                 patch.object(violetmusic.thumb, "close", new_callable=AsyncMock):
+                await violetmusic.stop()
+            mock_stop_all.assert_awaited_once()
+            mock_db_close.assert_awaited_once()
+        finally:
+            violetmusic.tasks.clear()
+            violetmusic.tasks.extend(orig_tasks)
+
+    async def test_periodic_media_cleanup_runs_wal_checkpoint(self):
+        from violetmusic.helpers import _media_cache
+
+        self.assertTrue(
+            hasattr(_media_cache, "run_periodic_media_cleanup"),
+            "Expected run_periodic_media_cleanup in _media_cache",
+        )
+        with patch.object(_media_cache, "purge_hot_disk_cache", new_callable=AsyncMock, return_value=0) as mock_hot, \
+             patch.object(_media_cache, "purge_expired_media_cache", new_callable=AsyncMock, return_value=0) as mock_exp, \
+             patch.object(db, "wal_checkpoint", new_callable=AsyncMock) as mock_wal:
+            await _media_cache.run_periodic_media_cleanup()
+        mock_hot.assert_awaited_once()
+        mock_exp.assert_awaited_once()
+        mock_wal.assert_awaited_once()
+
     async def test_delsudo_cannot_remove_owner(self):
         from violetmusic import app
         from violetmusic.plugins import sudoers as sudoers_plugin

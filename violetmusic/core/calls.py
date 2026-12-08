@@ -183,16 +183,34 @@ class TgCall(PyTgCalls):
         if task is not None and not task.done():
             task.cancel()
 
+    def _record_history(
+        self,
+        chat_id: int,
+        video_id: str | None,
+        title: str | None = None,
+        max_chats: int = 512,
+    ) -> None:
+        if video_id:
+            hist = self._history[chat_id]
+            if video_id not in hist:
+                hist.append(video_id)
+            while len(self._history) > max_chats:
+                self._history.pop(next(iter(self._history)), None)
+        if title:
+            norm_title = yt.normalize_title(title)
+            if norm_title:
+                thist = self._title_history[chat_id]
+                if norm_title not in thist:
+                    thist.append(norm_title)
+                while len(self._title_history) > max_chats:
+                    self._title_history.pop(next(iter(self._title_history)), None)
+
     def schedule_autoplay_prefetch(
         self, chat_id: int, current_media: Media | Track
     ) -> None:
         if not current_media or not current_media.id or not current_media.title:
             return
-        if current_media.id not in self._history[chat_id]:
-            self._history[chat_id].append(current_media.id)
-        norm_curr = yt.normalize_title(current_media.title)
-        if norm_curr and norm_curr not in self._title_history[chat_id]:
-            self._title_history[chat_id].append(norm_curr)
+        self._record_history(chat_id, current_media.id, current_media.title)
         if self._consecutive_autoplay[chat_id] >= getattr(config, "AUTOPLAY_MAX_CONSECUTIVE", 15):
             return
         existing = self._autoplay_prefetch_tasks.get(chat_id)
@@ -628,17 +646,7 @@ class TgCall(PyTgCalls):
             if not seek_time:
                 media.time = 1
                 self._skip_votes.pop(chat_id, None)
-                if media.id and (
-                    not self._history[chat_id] or self._history[chat_id][-1] != media.id
-                ):
-                    self._history[chat_id].append(media.id)
-                if media.title:
-                    norm_title = yt.normalize_title(media.title)
-                    if norm_title and (
-                        not self._title_history[chat_id]
-                        or self._title_history[chat_id][-1] != norm_title
-                    ):
-                        self._title_history[chat_id].append(norm_title)
+                self._record_history(chat_id, media.id, media.title)
                 if media.user != "✨ Autoplay":
                     self._consecutive_autoplay[chat_id] = 0
                 await db.add_call(chat_id)
@@ -737,6 +745,17 @@ class TgCall(PyTgCalls):
             await utils.safe_edit_message(message, _lang["error_rtmp"])
         except Exception as ex:
             logger.warning("Playback failed in %s: %s", chat_id, sanitize_error(ex))
+            if type(ex).__name__ in {
+                "UserBannedInChannel",
+                "ChatAdminRequired",
+                "ChannelPrivate",
+                "GroupcallForbidden",
+                "ChatWriteForbidden",
+                "PeerIdInvalid",
+            }:
+                self._assistant_vc_connected.discard(chat_id)
+                await self.stop(chat_id)
+                return
             await self.play_next(chat_id, allow_autoplay=False)
 
 
@@ -792,12 +811,7 @@ class TgCall(PyTgCalls):
         if not await self._has_human_listeners(chat_id):
             return False
 
-        if last_media.id and last_media.id not in self._history[chat_id]:
-            self._history[chat_id].append(last_media.id)
-        if last_media.title:
-            norm_last = yt.normalize_title(last_media.title)
-            if norm_last and norm_last not in self._title_history[chat_id]:
-                self._title_history[chat_id].append(norm_last)
+        self._record_history(chat_id, last_media.id, last_media.title)
 
         staged = self._staged_autoplay.pop(chat_id, None)
         staged_ok = False

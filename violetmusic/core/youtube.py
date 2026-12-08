@@ -1137,7 +1137,12 @@ class YouTube:
             return None
 
         if not matched_msg:
-            self._assistant_neg_cache[video_id] = time.monotonic() + 1800.0
+            now_mono = time.monotonic()
+            if len(self._assistant_neg_cache) > 512:
+                expired = [k for k, exp in self._assistant_neg_cache.items() if exp <= now_mono]
+                for k in expired:
+                    self._assistant_neg_cache.pop(k, None)
+            self._assistant_neg_cache[video_id] = now_mono + 1800.0
             return None
 
         CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)

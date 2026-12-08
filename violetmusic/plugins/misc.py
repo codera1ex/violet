@@ -101,6 +101,9 @@ async def auto_leave():
                     await asyncio.sleep(7)
             except asyncio.CancelledError:
                 raise
+            except errors.FloodWait as fw:
+                await asyncio.sleep(float(getattr(fw, "value", 5) or 5) + 1.0)
+                continue
             except Exception:
                 continue
 

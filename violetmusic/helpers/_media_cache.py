@@ -291,12 +291,17 @@ async def purge_hot_disk_cache(
     return removed
 
 
+async def run_periodic_media_cleanup() -> None:
+    await purge_hot_disk_cache()
+    await purge_expired_media_cache()
+    await db.wal_checkpoint()
+
+
 async def media_cache_cleanup_loop(interval: int = 300) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
-            await purge_hot_disk_cache()
-            await purge_expired_media_cache()
+            await run_periodic_media_cleanup()
         except asyncio.CancelledError:
             raise
         except Exception as ex:

@@ -90,15 +90,24 @@ async def stop() -> None:
         task.cancel()
         try:
             await task
-        except asyncio.exceptions.CancelledError:
+        except (asyncio.CancelledError, Exception):
             pass
 
-    await anon.stop_all()
-    await app.exit()
-    await userbot.exit()
-    await db.close()
-    await thumb.close()
+    for coro in (
+        anon.stop_all,
+        app.exit,
+        userbot.exit,
+        db.close,
+        thumb.close,
+    ):
+        try:
+            await coro()
+        except Exception:
+            pass
     if yt.api and yt.api.session:
-        await yt.api.session.close()
+        try:
+            await yt.api.session.close()
+        except Exception:
+            pass
 
     logger.info("Stopped.\n")
