@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import yt_dlp
 import random
@@ -42,6 +43,32 @@ from violetmusic.helpers import ExternalMediaApi, Track, utils
 
 def sanitize_error(msg: str) -> str:
     return re.sub(r"https?://[^\s]+", "<url>", str(msg or ""))
+
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_FFMPEG_MASTERING_LOCK = threading.Lock()
+
+
+def _run_ffmpeg_throttled(cmd: list[str], timeout: int = 120):
+    if os.name == "posix" and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+        except OSError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 class YouTube:
@@ -770,7 +797,9 @@ class YouTube:
                 "-loglevel",
                 "error",
                 "-threads",
-                "2",
+                "1",
+                "-filter_threads",
+                "1",
                 "-i",
                 source_path,
                 "-vn",
@@ -828,26 +857,24 @@ class YouTube:
         extracted_ok = False
         inc_ffmpeg()
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-            if (proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0) and has_filters:
-                if proc.stderr:
-                    logger.debug(
-                        "FFmpeg filter chain failed for %s, retrying plain Opus: %s",
-                        video_id,
-                        sanitize_error(proc.stderr.strip()),
+            with _FFMPEG_MASTERING_LOCK:
+                proc = _run_ffmpeg_throttled(cmd, timeout=120)
+                if (proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0) and has_filters:
+                    if proc.stderr:
+                        logger.debug(
+                            "FFmpeg filter chain failed for %s, retrying plain AAC: %s",
+                            video_id,
+                            sanitize_error(proc.stderr.strip()),
+                        )
+                    if tmp_path.exists():
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    proc = _run_ffmpeg_throttled(
+                        _build_transcode_cmd(with_filters=False),
+                        timeout=120,
                     )
-                if tmp_path.exists():
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                proc = subprocess.run(
-                    _build_transcode_cmd(with_filters=False),
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=False,
-                )
 
             if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
                 os.replace(tmp_path, out_path)

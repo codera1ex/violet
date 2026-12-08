@@ -700,10 +700,16 @@ class TgCall(PyTgCalls):
                     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -probesize 131072 -analyzeduration 500000"
                 )
             else:
-                ff_parts.append("-probesize 131072 -analyzeduration 500000")
+                ff_parts.append("-probesize 65536 -analyzeduration 250000")
+            quality_name = str(
+                getattr(config, "VC_AUDIO_QUALITY", "STUDIO") or "STUDIO"
+            ).strip().upper()
+            audio_quality = getattr(
+                types.AudioQuality, quality_name, types.AudioQuality.STUDIO
+            )
             return types.MediaStream(
                 media_path=path,
-                audio_parameters=types.AudioQuality.STUDIO,
+                audio_parameters=audio_quality,
                 video_parameters=types.VideoQuality.HD_720p,
                 audio_flags=types.MediaStream.Flags.REQUIRED,
                 video_flags=(

@@ -786,6 +786,8 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out.endswith(".m4a"))
         cmd_str = " ".join(captured_cmds[0])
         self.assertIn("-c:a aac", cmd_str)
+        self.assertIn("-threads 1", cmd_str)
+        self.assertIn("-filter_threads 1", cmd_str)
         self.assertIn("-b:a 256k", cmd_str)
         self.assertIn("-ar 48000", cmd_str)
         self.assertIn("-ac 2", cmd_str)
@@ -831,6 +833,17 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
                 delattr(app, "name")
             elif orig_name is not None:
                 app.name = orig_name
+
+    async def test_vc_audio_quality_config_and_lean_disk_stream_params(self):
+        import inspect
+        from config import Config
+        import violetmusic.core.calls as calls_mod
+
+        fresh_cfg = Config()
+        self.assertEqual(fresh_cfg.VC_AUDIO_QUALITY, "STUDIO")
+        src = inspect.getsource(calls_mod.TgCall.play_media)
+        self.assertIn("VC_AUDIO_QUALITY", src)
+        self.assertIn("-probesize 65536 -analyzeduration 250000", src)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ def _install_missing_third_party_stubs() -> None:
             "Flags": SimpleNamespace(REQUIRED="REQUIRED", AUTO_DETECT="AUTO_DETECT", IGNORE="IGNORE"),
         },
     )
-    sys.modules["pytgcalls.types"].AudioQuality = SimpleNamespace(HIGH="HIGH", STUDIO="STUDIO")
+    sys.modules["pytgcalls.types"].AudioQuality = SimpleNamespace(HIGH="HIGH", STUDIO="STUDIO", MEDIUM="MEDIUM")
     sys.modules["pytgcalls.types"].VideoQuality = SimpleNamespace(HD_720p="HD_720p")
     sys.modules["pytgcalls.types"].GroupCallConfig = MagicMock
     sys.modules["pytgcalls.types"].Update = object
