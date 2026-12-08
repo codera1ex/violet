@@ -97,6 +97,22 @@ async def start(_, message: types.Message):
     if len(message.command) > 1 and message.command[1] == "help":
         return await _help(_, message)
 
+    if len(message.command) > 1 and message.command[1].startswith("aud_"):
+        video_id = message.command[1][4:].strip()
+        if video_id:
+            tg_row = await db.get_tg_cached_audio(video_id)
+            if tg_row and tg_row.get("tg_file_id"):
+                try:
+                    await message.reply_audio(audio=tg_row["tg_file_id"])
+                    return
+                except Exception:
+                    pass
+            if config.DOWNLOAD_BOT_USERNAME:
+                return await message.reply_text(
+                    f"Audio is not cached yet. Try @{config.DOWNLOAD_BOT_USERNAME} or play it in a group first."
+                )
+            return await message.reply_text("Audio is not cached yet.")
+
     private = message.chat.type == enums.ChatType.PRIVATE
     caption = build_start_caption(message.from_user.first_name, private)
     key = buttons.start_key(message.lang, private)

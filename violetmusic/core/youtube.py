@@ -47,6 +47,7 @@ class YouTube:
         self._inflight: dict[tuple[str, bool], asyncio.Task[str | None]] = {}
         self._inflight_downloads = self._inflight
         self._progressive_states: dict[tuple[str, bool], tuple[asyncio.Event, dict]] = {}
+        self._inflight_tg_uploads: set[str] = set()
         self._deno_logged = False
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
@@ -844,12 +845,71 @@ class YouTube:
         except Exception:
             return False
 
+    def schedule_tg_upload(
+        self,
+        video_id: str,
+        file_path: str,
+        title: str = "",
+        duration: int = 0,
+    ) -> None:
+        storage_chat_id = config.get_storage_chat_id()
+        if (
+            not storage_chat_id
+            or not video_id
+            or not file_path
+            or video_id in self._inflight_tg_uploads
+            or not os.path.isfile(file_path)
+        ):
+            return
+        self._inflight_tg_uploads.add(video_id)
+
+        async def _upload() -> None:
+            try:
+                from violetmusic import app
+                from violetmusic.helpers._media_cache import (
+                    get_tg_cached_audio,
+                    save_tg_cached_audio,
+                )
+
+                existing = await get_tg_cached_audio(video_id)
+                if existing and existing.get("tg_file_id"):
+                    return
+                safe_title = (title or "Unknown")[:64]
+                msg = await app.send_audio(
+                    chat_id=storage_chat_id,
+                    audio=file_path,
+                    title=safe_title,
+                    duration=int(duration or 0),
+                    performer="Violet Music",
+                    caption=f"🎵 {safe_title}\n🆔 <code>{video_id}</code>",
+                )
+                audio_obj = getattr(msg, "audio", None)
+                if msg and audio_obj and getattr(audio_obj, "file_id", None):
+                    await save_tg_cached_audio(
+                        video_id=video_id,
+                        tg_file_id=audio_obj.file_id,
+                        tg_chat_id=msg.chat.id,
+                        tg_message_id=msg.id,
+                        title=safe_title,
+                        duration=int(duration or 0),
+                    )
+                    logger.info("tg_cloud_upload ok id=%s msg_id=%s", video_id, msg.id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("tg_cloud_upload failed for %s: %s", video_id, sanitize_error(ex))
+            finally:
+                self._inflight_tg_uploads.discard(video_id)
+
+        spawn_tracked_task(_upload(), name=f"tg_upload:{video_id}")
+
     async def prepare_progressive_or_full(
         self,
         video_id: str,
         video: bool = False,
         title: str = "",
         artist: str = "",
+        duration: int = 0,
         use_prefetch_sem: bool = False,
     ) -> tuple[str | None, bool]:
         if not video:
@@ -871,6 +931,7 @@ class YouTube:
                 video=video,
                 title=title,
                 artist=artist,
+                duration=duration,
                 use_prefetch_sem=use_prefetch_sem,
             )
             return full_path, False
@@ -889,6 +950,7 @@ class YouTube:
                     False,
                     title=title,
                     artist=artist,
+                    duration=duration,
                     use_prefetch_sem=False,
                     ready_event=ready_event,
                     ready_info=ready_info,
@@ -932,6 +994,7 @@ class YouTube:
         video: bool = False,
         title: str = "",
         artist: str = "",
+        duration: int = 0,
         use_prefetch_sem: bool = False,
     ) -> str | None:
         if not video:
@@ -956,6 +1019,7 @@ class YouTube:
                     video,
                     title=title,
                     artist=artist,
+                    duration=duration,
                     use_prefetch_sem=use_prefetch_sem,
                 )
             )
@@ -976,6 +1040,7 @@ class YouTube:
         video: bool = False,
         title: str = "",
         artist: str = "",
+        duration: int = 0,
         use_prefetch_sem: bool = False,
         ready_event: asyncio.Event | None = None,
         ready_info: dict | None = None,
@@ -1119,7 +1184,7 @@ class YouTube:
                     },
                 }
 
-            extracted_meta: dict[str, str] = {"title": title, "artist": artist}
+            extracted_meta: dict = {"title": title, "artist": artist, "duration": duration}
 
             def _download():
                 t_ydl_start = time.perf_counter()
@@ -1136,6 +1201,8 @@ class YouTube:
                                 extracted_meta["artist"] = (
                                     info.get("channel") or info.get("uploader") or ""
                                 )
+                            if not extracted_meta["duration"] and info.get("duration"):
+                                extracted_meta["duration"] = int(info.get("duration") or 0)
                             if info.get("ext") and not metrics["ext"]:
                                 metrics["ext"] = info["ext"]
                             if info.get("acodec") and not metrics["acodec"]:
@@ -1161,6 +1228,7 @@ class YouTube:
                 source_path = await asyncio.to_thread(_download)
             title = extracted_meta["title"]
             artist = extracted_meta["artist"]
+            duration = int(extracted_meta.get("duration") or duration or 0)
 
         if not source_path or video:
             return source_path
@@ -1189,6 +1257,12 @@ class YouTube:
                 video_id,
                 final_path,
                 ttl_days=config.CACHE_TTL_DAYS,
+            )
+            self.schedule_tg_upload(
+                video_id=video_id,
+                file_path=final_path,
+                title=title,
+                duration=duration,
             )
 
         t_end = time.perf_counter()

@@ -480,3 +480,35 @@ async def _settings_cb(_, query: types.CallbackQuery):
             autoplay=_autoplay,
         ),
     )
+
+
+@app.on_callback_query(filters.regex(r"^get_cached_aud:([A-Za-z0-9_-]{11})$") & ~app.bl_users)
+async def _get_cached_audio_cb(_, query: types.CallbackQuery):
+    video_id = query.matches[0].group(1)
+    tg_row = await db.get_tg_cached_audio(video_id)
+    if not tg_row or not tg_row.get("tg_file_id"):
+        return await utils.safe_answer_callback(
+            query, "Audio is not cached yet.", show_alert=True
+        )
+
+    try:
+        await app.send_audio(
+            chat_id=query.from_user.id,
+            audio=tg_row["tg_file_id"],
+        )
+        return await utils.safe_answer_callback(
+            query, "Sent cached audio to your DM!", show_alert=False
+        )
+    except Exception:
+        bot_username = getattr(app, "username", "") or ""
+        if bot_username:
+            return await utils.safe_answer_callback(
+                query,
+                f"Start me in DM first: https://t.me/{bot_username}?start=aud_{video_id}",
+                show_alert=True,
+            )
+        return await utils.safe_answer_callback(
+            query,
+            "Please start me in DM first to receive audio.",
+            show_alert=True,
+        )

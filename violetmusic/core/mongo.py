@@ -109,10 +109,18 @@ class Database:
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
                     last_accessed_at REAL NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    tg_file_id TEXT,
+                    tg_chat_id INTEGER,
+                    tg_message_id INTEGER,
+                    tg_cached_at REAL,
+                    title TEXT NOT NULL DEFAULT '',
+                    duration INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_media_cache_expires_at
                     ON media_cache (expires_at);
+                CREATE INDEX IF NOT EXISTS idx_media_cache_video_id
+                    ON media_cache (video_id);
                 CREATE TABLE IF NOT EXISTS user_favorites (
                     user_id INTEGER NOT NULL,
                     video_id TEXT NOT NULL,
@@ -180,6 +188,22 @@ class Database:
                 conn.execute("ALTER TABLE user_listens ADD COLUMN chat_id INTEGER DEFAULT 0")
             if "played_at" not in ul_cols:
                 conn.execute("ALTER TABLE user_listens ADD COLUMN played_at REAL DEFAULT 0")
+            mc_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(media_cache)").fetchall()
+            }
+            if "tg_file_id" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN tg_file_id TEXT")
+            if "tg_chat_id" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN tg_chat_id INTEGER")
+            if "tg_message_id" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN tg_message_id INTEGER")
+            if "tg_cached_at" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN tg_cached_at REAL")
+            if "title" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+            if "duration" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN duration INTEGER NOT NULL DEFAULT 0")
             conn.commit()
             self._conn = conn
 
@@ -663,13 +687,15 @@ class Database:
             self.users.extend(await self._run(_q))
         return self.users
 
-    # MEDIA CACHE METHODS (7-DAY TTL STORE)
+    # MEDIA CACHE METHODS (7-DAY TTL STORE + TG CLOUD FILE_ID)
     async def get_media_cache(self, cache_key: str) -> dict | None:
         def _q(conn: sqlite3.Connection, key: str):
             row = conn.execute(
                 """
                 SELECT cache_key, video_id, file_path, file_size,
-                       created_at, expires_at, last_accessed_at, hit_count
+                       created_at, expires_at, last_accessed_at, hit_count,
+                       tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
+                       title, duration
                 FROM media_cache
                 WHERE cache_key = ?
                 """,
@@ -755,11 +781,120 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT cache_key, video_id, file_path, file_size,
-                       created_at, expires_at, last_accessed_at, hit_count
+                       created_at, expires_at, last_accessed_at, hit_count,
+                       tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
+                       title, duration
                 FROM media_cache
                 """
             ).fetchall()
             return [dict(row) for row in rows]
+
+        return await self._run(_q)
+
+    async def get_tg_cached_audio(self, video_id: str) -> dict | None:
+        def _q(conn: sqlite3.Connection, vid: str):
+            row = conn.execute(
+                """
+                SELECT cache_key, video_id, file_path, file_size,
+                       created_at, expires_at, last_accessed_at, hit_count,
+                       tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
+                       title, duration
+                FROM media_cache
+                WHERE (video_id = ? OR cache_key = ?)
+                  AND tg_file_id IS NOT NULL
+                  AND tg_file_id != ''
+                LIMIT 1
+                """,
+                (vid, f"{vid}:audio"),
+            ).fetchone()
+            return dict(row) if row else None
+
+        return await self._run(_q, video_id)
+
+    async def save_tg_cached_audio(
+        self,
+        video_id: str,
+        tg_file_id: str,
+        tg_chat_id: int,
+        tg_message_id: int,
+        title: str = "",
+        duration: int = 0,
+    ) -> None:
+        def _q(
+            conn: sqlite3.Connection,
+            vid: str,
+            fid: str,
+            cid: int,
+            mid: int,
+            t: str,
+            dur: int,
+        ):
+            now = time.time()
+            cache_key = f"{vid}:audio"
+            conn.execute(
+                """
+                INSERT INTO media_cache (
+                    cache_key, video_id, file_path, file_size,
+                    created_at, expires_at, last_accessed_at, hit_count,
+                    tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
+                    title, duration
+                ) VALUES (?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    tg_file_id = excluded.tg_file_id,
+                    tg_chat_id = excluded.tg_chat_id,
+                    tg_message_id = excluded.tg_message_id,
+                    tg_cached_at = excluded.tg_cached_at,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_cache.title END,
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE media_cache.duration END,
+                    expires_at = MAX(media_cache.expires_at, excluded.expires_at),
+                    last_accessed_at = excluded.last_accessed_at
+                """,
+                (
+                    cache_key,
+                    vid,
+                    now,
+                    now + (365 * 86400),
+                    now,
+                    fid,
+                    cid,
+                    mid,
+                    now,
+                    t,
+                    int(dur or 0),
+                ),
+            )
+            conn.commit()
+
+        await self._run(_q, video_id, tg_file_id, tg_chat_id, tg_message_id, title, duration)
+
+    async def invalidate_tg_cached_audio(self, video_id: str) -> None:
+        def _q(conn: sqlite3.Connection, vid: str):
+            conn.execute(
+                """
+                UPDATE media_cache
+                SET tg_file_id = NULL,
+                    tg_chat_id = NULL,
+                    tg_message_id = NULL,
+                    tg_cached_at = NULL
+                WHERE video_id = ? OR cache_key = ?
+                """,
+                (vid, f"{vid}:audio"),
+            )
+            conn.commit()
+
+        await self._run(_q, video_id)
+
+    async def get_tg_cache_count(self) -> int:
+        def _q(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM media_cache
+                WHERE tg_file_id IS NOT NULL AND tg_file_id != ''
+                """
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
 
         return await self._run(_q)
 

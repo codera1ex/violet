@@ -34,6 +34,8 @@ _counters: dict[str, int] = {
     "active_ffmpeg": 0,
     "cache_hits": 0,
     "cache_misses": 0,
+    "tg_cache_hits": 0,
+    "tg_cache_misses": 0,
 }
 
 
@@ -124,6 +126,14 @@ def record_cache_miss() -> None:
     _counters["cache_misses"] += 1
 
 
+def record_tg_cache_hit() -> None:
+    _counters["tg_cache_hits"] += 1
+
+
+def record_tg_cache_miss() -> None:
+    _counters["tg_cache_misses"] += 1
+
+
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -144,6 +154,9 @@ def get_perf_summary() -> dict:
     hits = _counters["cache_hits"]
     misses = _counters["cache_misses"]
     total_lookups = hits + misses
+    tg_hits = _counters["tg_cache_hits"]
+    tg_misses = _counters["tg_cache_misses"]
+    tg_total = tg_hits + tg_misses
     summary["loop"] = {
         "current_lag_ms": round(float(_loop_stats["current_lag_ms"]), 1),
         "max_lag_ms": round(float(_loop_stats["max_lag_ms"]), 1),
@@ -154,4 +167,7 @@ def get_perf_summary() -> dict:
     summary["cache_hits"] = hits
     summary["cache_misses"] = misses
     summary["cache_hit_rate"] = round((hits * 100.0 / total_lookups), 1) if total_lookups else 0.0
+    summary["tg_cache_hits"] = tg_hits
+    summary["tg_cache_misses"] = tg_misses
+    summary["tg_cache_hit_rate"] = round((tg_hits * 100.0 / tg_total), 1) if tg_total else 0.0
     return summary

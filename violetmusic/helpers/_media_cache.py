@@ -135,6 +135,55 @@ async def put_cached_audio(
         logger.warning("media_cache upsert failed for %s: %s", cache_key, ex)
 
 
+async def get_tg_cached_audio(video_id: str) -> dict | None:
+    return await db.get_tg_cached_audio(video_id)
+
+
+async def save_tg_cached_audio(
+    video_id: str,
+    tg_file_id: str,
+    tg_chat_id: int,
+    tg_message_id: int,
+    title: str = "",
+    duration: int = 0,
+) -> None:
+    await db.save_tg_cached_audio(
+        video_id,
+        tg_file_id,
+        tg_chat_id,
+        tg_message_id,
+        title=title,
+        duration=duration,
+    )
+
+
+async def invalidate_tg_cached_audio(video_id: str) -> None:
+    await db.invalidate_tg_cached_audio(video_id)
+
+
+async def get_tg_cache_count() -> int:
+    return await db.get_tg_cache_count()
+
+
+async def get_cache_disk_mb() -> float:
+    def _calc() -> float:
+        if not CACHE_AUDIO_DIR.is_dir():
+            return 0.0
+        protected = _protected_db_names()
+        total = 0
+        for entry in CACHE_AUDIO_DIR.iterdir():
+            if entry.name in protected:
+                continue
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except OSError:
+                pass
+        return total / (1024.0 * 1024.0)
+
+    return await asyncio.to_thread(_calc)
+
+
 async def purge_expired_media_cache() -> int:
     now = time.time()
     removed = 0
@@ -148,12 +197,12 @@ async def purge_expired_media_cache() -> int:
             expired = now >= row.get("expires_at", 0)
             valid_file, _ = await asyncio.to_thread(_file_valid_sync, file_path)
 
-            if expired or not valid_file:
+            if expired or (not valid_file and not row.get("tg_file_id")):
                 if file_path:
                     await asyncio.to_thread(_safe_remove_sync, file_path)
                 await db.delete_media_cache(cache_key)
                 removed += 1
-            else:
+            elif valid_file:
                 try:
                     active_paths.add(str(Path(file_path).resolve()))
                 except OSError:
@@ -185,10 +234,51 @@ async def purge_expired_media_cache() -> int:
     return removed
 
 
-async def media_cache_cleanup_loop(interval: int = 3600) -> None:
+async def purge_hot_disk_cache(
+    hot_ttl_seconds: int = 900,
+    orphan_ttl_seconds: int = 1800,
+) -> int:
+    if not CACHE_AUDIO_DIR.is_dir():
+        return 0
+    from violetmusic import anon
+
+    now = time.time()
+    protected = _protected_db_names()
+    removed = 0
+
+    def _list_candidates() -> list[tuple[Path, float]]:
+        items: list[tuple[Path, float]] = []
+        for entry in CACHE_AUDIO_DIR.iterdir():
+            if entry.name in protected:
+                continue
+            try:
+                if entry.is_file():
+                    items.append((entry, now - entry.stat().st_mtime))
+            except OSError:
+                continue
+        return items
+
+    for entry, age_sec in await asyncio.to_thread(_list_candidates):
+        if age_sec < hot_ttl_seconds:
+            continue
+        if anon.is_file_in_use(entry):
+            continue
+        video_id = entry.name.split(".", 1)[0]
+        tg_row = await get_tg_cached_audio(video_id)
+        if (tg_row and tg_row.get("tg_file_id")) or age_sec >= orphan_ttl_seconds:
+            if await asyncio.to_thread(_safe_remove_sync, entry):
+                removed += 1
+
+    if removed:
+        logger.info("Hot disk reaper removed %d cached audio file(s).", removed)
+    return removed
+
+
+async def media_cache_cleanup_loop(interval: int = 300) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
+            await purge_hot_disk_cache()
             await purge_expired_media_cache()
         except asyncio.CancelledError:
             raise

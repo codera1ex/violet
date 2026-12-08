@@ -21,6 +21,8 @@ from violetmusic.core.perf import (
     record_cache_hit,
     record_cache_miss,
     record_metric,
+    record_tg_cache_hit,
+    record_tg_cache_miss,
     spawn_tracked_task,
 )
 from violetmusic.core.youtube import sanitize_error
@@ -42,6 +44,36 @@ class TgCall(PyTgCalls):
         self._vc_join_locks: dict[int, asyncio.Lock] = {}
         self._chat_generation: dict[int, int] = defaultdict(int)
         self._idle_leave_tasks: dict[int, asyncio.Task] = {}
+        self._active_playback_files: dict[str, int] = {}
+        self._chat_active_file: dict[int, str] = {}
+
+    def _acquire_playback_file(self, chat_id: int, file_path: str | None) -> None:
+        self._release_playback_file(chat_id)
+        if not file_path or file_path.startswith(("http://", "https://")):
+            return
+        try:
+            resolved = str(Path(file_path).resolve())
+        except OSError:
+            resolved = file_path
+        self._active_playback_files[resolved] = self._active_playback_files.get(resolved, 0) + 1
+        self._chat_active_file[chat_id] = resolved
+
+    def _release_playback_file(self, chat_id: int) -> None:
+        resolved = self._chat_active_file.pop(chat_id, None)
+        if not resolved:
+            return
+        cnt = self._active_playback_files.get(resolved, 0) - 1
+        if cnt > 0:
+            self._active_playback_files[resolved] = cnt
+        else:
+            self._active_playback_files.pop(resolved, None)
+
+    def is_file_in_use(self, file_path: str | Path) -> bool:
+        try:
+            resolved = str(Path(file_path).resolve())
+        except OSError:
+            resolved = str(file_path)
+        return self._active_playback_files.get(resolved, 0) > 0
 
     def get_vc_join_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._vc_join_locks.get(chat_id)
@@ -176,6 +208,7 @@ class TgCall(PyTgCalls):
         self._consecutive_autoplay.pop(chat_id, None)
         self._skip_votes.pop(chat_id, None)
         self._assistant_vc_connected.discard(chat_id)
+        self._release_playback_file(chat_id)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
 
@@ -221,10 +254,14 @@ class TgCall(PyTgCalls):
 
         if not media.video:
             from violetmusic.helpers._media_cache import (
+                CACHE_AUDIO_DIR,
                 find_cached_audio_on_disk,
+                get_tg_cached_audio,
                 get_valid_cached_audio,
+                invalidate_tg_cached_audio,
             )
 
+            # Tier 1: Hot local disk cache (<1ms)
             if cached := find_cached_audio_on_disk(media.id):
                 elapsed = (time.perf_counter() - t0) * 1000
                 record_cache_hit()
@@ -246,6 +283,40 @@ class TgCall(PyTgCalls):
                     elapsed,
                 )
                 return cached
+
+            # Tier 2: Telegram Storage Channel file_id hit (zero YouTube extraction)
+            tg_row = await get_tg_cached_audio(media.id)
+            if tg_row and tg_row.get("tg_file_id"):
+                CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                target_path = CACHE_AUDIO_DIR / f"{media.id}.opus"
+                try:
+                    downloaded = await app.download_media(
+                        tg_row["tg_file_id"],
+                        file_name=str(target_path),
+                    )
+                    if (
+                        downloaded
+                        and os.path.isfile(downloaded)
+                        and os.path.getsize(downloaded) > 10240
+                    ):
+                        elapsed = (time.perf_counter() - t0) * 1000
+                        record_tg_cache_hit()
+                        record_metric("resolve_ms", elapsed)
+                        logger.info(
+                            "resolve_playable_path tg_cache_hit (%s) in %.0fms",
+                            media.id,
+                            elapsed,
+                        )
+                        return str(downloaded)
+                except Exception as ex:
+                    logger.debug(
+                        "TG cache download failed for %s: %s",
+                        media.id,
+                        sanitize_error(ex),
+                    )
+                await invalidate_tg_cached_audio(media.id)
+
+            record_tg_cache_miss()
         elif cached := yt._find_cached_file(media.id, media.video):
             elapsed = (time.perf_counter() - t0) * 1000
             record_cache_hit()
@@ -257,14 +328,17 @@ class TgCall(PyTgCalls):
             )
             return cached
 
+        # Tier 3: Cold YouTube extraction + background TG upload
         record_cache_miss()
         track_title = media.title or ""
         track_artist = getattr(media, "channel_name", "") or ""
+        track_dur = int(getattr(media, "duration_sec", 0) or 0)
         local_path, is_progressive = await yt.prepare_progressive_or_full(
             media.id,
             video=media.video,
             title=track_title,
             artist=track_artist,
+            duration=track_dur,
             use_prefetch_sem=use_prefetch_sem,
         )
         setattr(media, "_is_progressive", is_progressive)
@@ -338,6 +412,7 @@ class TgCall(PyTgCalls):
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
                 t_tgcalls = time.perf_counter()
+                self._acquire_playback_file(chat_id, media.file_path)
                 try:
                     await client.play(
                         chat_id=chat_id,
@@ -346,9 +421,11 @@ class TgCall(PyTgCalls):
                     )
                     tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
                 except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
+                    self._release_playback_file(chat_id)
                     raise
                 except Exception as stream_err:
                     if not is_remote or not media.id:
+                        self._release_playback_file(chat_id)
                         raise
                     logger.debug(
                         "Remote stream failed in %s (%s), falling back to local: %s",
@@ -364,9 +441,11 @@ class TgCall(PyTgCalls):
                         artist=getattr(media, "channel_name", "") or "",
                     )
                     if not local_path or self.get_generation(chat_id) != expected_gen:
+                        self._release_playback_file(chat_id)
                         raise
                     media.file_path = local_path
                     source_label = "disk"
+                    self._acquire_playback_file(chat_id, local_path)
                     t_tgcalls = time.perf_counter()
                     await client.play(
                         chat_id=chat_id,
@@ -573,6 +652,7 @@ class TgCall(PyTgCalls):
 
         finished = queue.get_current(chat_id)
         media = queue.get_next(chat_id)
+        self._release_playback_file(chat_id)
         if finished:
             self.cleanup_file(finished.file_path)
 

@@ -38,6 +38,7 @@ class Config:
         self.AUDIO_PEAK_PROTECT: bool = getenv("AUDIO_PEAK_PROTECT", "True").lower() == "true"
 
         self.LOGGER_ID = int(getenv("LOGGER_ID", 0))
+        self.STORAGE_CHANNEL_ID = int(getenv("STORAGE_CHANNEL_ID", "0"))
         self.OWNER_ID = int(getenv("OWNER_ID", 0))
         self.OWNER_URL = getenv("OWNER_URL", "https://t.me/m/N9VGxc5OMjdl")
 
@@ -57,6 +58,11 @@ class Config:
         self.VIDEO_API_URL = getenv("VIDEO_API_URL", None)
         self.API_KEY = getenv("API_KEY", None)
         self.YTDLP_PROXY_URL = _normalize_proxy_url(getenv("YTDLP_PROXY_URL"))
+
+    def get_storage_chat_id(self) -> int:
+        if self.STORAGE_CHANNEL_ID != 0:
+            return self.STORAGE_CHANNEL_ID
+        return self.LOGGER_ID or getattr(self, "LOG_GROUP_ID", 0)
 
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
         self.AUTO_END: bool = getenv("AUTO_END", "True").lower() == "true"
