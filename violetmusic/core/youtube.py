@@ -89,14 +89,43 @@ class YouTube:
     @staticmethod
     def normalize_title(title: str) -> str:
         text = (title or "").lower()
+        # Strip everything after common title separators like | or //
+        text = re.split(r"\s*(?:\||//)\s*", text, maxsplit=1)[0]
+        # Strip complete and truncated (from [:25]) bracketed metadata
         text = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", text)
+        text = re.sub(r"[\(\[\{].*$", " ", text)
         text = re.sub(
-            r"\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|full\s*(song|video)|audio|hd|4k|mv)\b",
+            r"\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrical|lyrics|"
+            r"full\s*(song|video|audio)|film\s*version|version|slowed|reverb|lofi|lo-fi|"
+            r"unplugged|acoustic|remix|cover|live|audio|video|hd|4k|8k|mv|feat|ft)\b",
             " ",
             text,
         )
         text = re.sub(r"[^a-z0-9\u0900-\u097f]+", " ", text)
         return re.sub(r"\s+", " ", text).strip()
+
+    @classmethod
+    def is_duplicate_title(cls, candidate_title: str, excluded_titles: set[str]) -> bool:
+        raw_norm = re.sub(r"\s+", " ", (candidate_title or "").strip().lower())
+        if raw_norm and raw_norm in excluded_titles:
+            return True
+        norm = cls.normalize_title(candidate_title)
+        if not norm:
+            return False
+        if norm in excluded_titles:
+            return True
+        cand_tokens = set(norm.split())
+        for ex in excluded_titles:
+            if not ex:
+                continue
+            if len(norm) >= 6 and len(ex) >= 6 and (norm.startswith(ex) or ex.startswith(norm)):
+                return True
+            ex_tokens = set(ex.split())
+            if cand_tokens and ex_tokens:
+                overlap = len(cand_tokens & ex_tokens) / max(len(cand_tokens), len(ex_tokens))
+                if overlap >= 0.8 and min(len(cand_tokens), len(ex_tokens)) >= 2:
+                    return True
+        return False
 
     @staticmethod
     def detect_mood(text: str) -> str:
@@ -329,6 +358,9 @@ class YouTube:
             excluded_ids.add(video_id)
         excluded_titles = set(exclude_titles or ())
         if title:
+            raw_curr = re.sub(r"\s+", " ", title.strip().lower())
+            if raw_curr:
+                excluded_titles.add(raw_curr)
             norm_curr = self.normalize_title(title)
             if norm_curr:
                 excluded_titles.add(norm_curr)
@@ -347,9 +379,9 @@ class YouTube:
         def _add_candidate(track: Track, rank_bonus: int) -> None:
             if not track.id or track.id in seen_ids or track.id in excluded_ids:
                 return
-            norm = self.normalize_title(track.title or "")
-            if norm and norm in excluded_titles:
+            if self.is_duplicate_title(track.title or "", excluded_titles):
                 return
+            norm = self.normalize_title(track.title or "")
             seen_ids.add(track.id)
 
             cand_ctx = f"{track.title or ''} {track.channel_name or ''}".strip()

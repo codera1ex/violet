@@ -275,6 +275,84 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         mock_next.assert_not_awaited()
         mock_ans.assert_awaited()
 
+    async def test_autoplay_excludes_played_ids_and_near_duplicate_titles(self):
+        yt_inst = YouTube()
+        fake_results = {
+            "result": [
+                {
+                    "id": "sameVid0001",
+                    "title": "Tum Hi Ho (Official Video)",
+                    "duration": "4:22",
+                    "channel": {"name": "T-Series"},
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/sameVid0001/hqdefault.jpg"}],
+                    "link": "https://www.youtube.com/watch?v=sameVid0001",
+                    "viewCount": {"short": "100M"},
+                },
+                {
+                    "id": "reupload002",
+                    "title": "Tum Hi Ho (Lyrics) | Arijit Singh",
+                    "duration": "4:22",
+                    "channel": {"name": "LyricHub"},
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/reupload002/hqdefault.jpg"}],
+                    "link": "https://www.youtube.com/watch?v=reupload002",
+                    "viewCount": {"short": "10M"},
+                },
+                {
+                    "id": "reupload003",
+                    "title": "Tum Hi Ho (Film Version)",
+                    "duration": "4:20",
+                    "channel": {"name": "T-Series"},
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/reupload003/hqdefault.jpg"}],
+                    "link": "https://www.youtube.com/watch?v=reupload003",
+                    "viewCount": {"short": "20M"},
+                },
+                {
+                    "id": "nextSong004",
+                    "title": "Channa Mereya (Full Song)",
+                    "duration": "4:49",
+                    "channel": {"name": "Sony Music India"},
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/nextSong004/hqdefault.jpg"}],
+                    "link": "https://www.youtube.com/watch?v=nextSong004",
+                    "viewCount": {"short": "200M"},
+                },
+            ]
+        }
+        with patch("violetmusic.core.youtube.VideosSearch") as mock_vs:
+            mock_vs.return_value.next = AsyncMock(return_value=fake_results)
+            cands = await yt_inst.search_related_candidates(
+                video_id="",
+                title="Tum Hi Ho (Aashiqui 2",  # truncated [:25] with unclosed '('
+                channel_name="Arijit Singh",
+                exclude_ids={"sameVid0001"},
+                max_candidates=3,
+            )
+
+        self.assertEqual([c.id for c in cands], ["nextSong004"])
+
+    async def test_autoplay_staged_duplicate_is_rejected_and_advances(self):
+        chat_id = -100777111555
+        calls = TgCall()
+        last_media = Track(id="played00001", title="Kesariya (Official Video)", duration_sec=200, video=False)
+        dup_staged = Track(id="dupUpload02", title="Kesariya (Lyrics) | Arijit", duration_sec=200, video=False)
+        fresh_next = Track(id="freshNext03", title="Apna Bana Le", duration_sec=210, video=False)
+
+        calls._history[chat_id].append("played00001")
+        calls._title_history[chat_id].append(YouTube.normalize_title("Kesariya (Official Video)"))
+        calls._staged_autoplay[chat_id] = dup_staged
+
+        fake_msg = SimpleNamespace(id=777)
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.yt.search_related_candidates", new_callable=AsyncMock, return_value=[fresh_next]) as mock_search, \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=fake_msg), \
+             patch.object(calls, "resolve_playable_path", new_callable=AsyncMock, return_value=str(self.tmp_path / "fresh.opus")), \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            ok = await calls._try_autoplay(chat_id, last_media)
+
+        self.assertTrue(ok)
+        mock_search.assert_awaited_once()
+        self.assertEqual(mock_play.call_args.args[2].id, "freshNext03")
+        self.assertNotIn(chat_id, calls._staged_autoplay)
+
 
 if __name__ == "__main__":
     unittest.main()

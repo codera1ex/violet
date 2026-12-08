@@ -167,6 +167,11 @@ class TgCall(PyTgCalls):
     ) -> None:
         if not current_media or not current_media.id or not current_media.title:
             return
+        if current_media.id not in self._history[chat_id]:
+            self._history[chat_id].append(current_media.id)
+        norm_curr = yt.normalize_title(current_media.title)
+        if norm_curr and norm_curr not in self._title_history[chat_id]:
+            self._title_history[chat_id].append(norm_curr)
         if self._consecutive_autoplay[chat_id] >= getattr(config, "AUTOPLAY_MAX_CONSECUTIVE", 15):
             return
         existing = self._autoplay_prefetch_tasks.get(chat_id)
@@ -758,16 +763,22 @@ class TgCall(PyTgCalls):
         if not await self._has_human_listeners(chat_id):
             return False
 
+        if last_media.id and last_media.id not in self._history[chat_id]:
+            self._history[chat_id].append(last_media.id)
+        if last_media.title:
+            norm_last = yt.normalize_title(last_media.title)
+            if norm_last and norm_last not in self._title_history[chat_id]:
+                self._title_history[chat_id].append(norm_last)
+
         staged = self._staged_autoplay.pop(chat_id, None)
         staged_ok = False
         chosen: Track | None = None
         msg = None
 
         if staged and staged.id:
-            norm_staged = yt.normalize_title(staged.title or "")
             if (
                 staged.id not in self._history[chat_id]
-                and (not norm_staged or norm_staged not in self._title_history[chat_id])
+                and not yt.is_duplicate_title(staged.title or "", set(self._title_history[chat_id]))
             ):
                 msg = await utils.safe_send(chat_id, "✨ Autoplay: loading next track...")
                 if not msg:
