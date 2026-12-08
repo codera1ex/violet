@@ -366,6 +366,9 @@ class TgCall(PyTgCalls):
                     return
                 if not await db.get_autoplay(chat_id):
                     return
+                await wait_for_playback_idle(timeout=2.0)
+                if self.get_generation(chat_id) != expected_gen:
+                    return
                 candidates = await yt.search_related_candidates(
                     video_id=current_media.id or "",
                     title=current_media.title or "",

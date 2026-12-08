@@ -421,35 +421,44 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(chat_id, calls._chat_generation)
 
     async def test_extract_audio_sync_skips_ffprobe_when_eq_or_limiter_enabled(self):
-        yt_inst = YouTube()
-        src = self.tmp_path / "raw_in.webm"
-        src.write_bytes(b"12345")
-        captured_cmds = []
+        from violetmusic.helpers import _media_cache
 
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            Path(cmd[-1]).write_bytes(b"OggS" + b"0" * 20480)
-            return SimpleNamespace(returncode=0, stderr="")
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "eq_probe_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            yt_inst = YouTube()
+            src = self.tmp_path / "raw_in.webm"
+            src.write_bytes(b"12345")
+            captured_cmds = []
 
-        with patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
-             patch.object(config, "AUDIO_PEAK_PROTECT", True), \
-             patch.object(yt_inst, "_probe_audio_sync", side_effect=AssertionError("ffprobe should be skipped")) as mock_probe, \
-             patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
-            out = yt_inst._extract_audio_sync(str(src), "eqProbeVid1", title="Sad Song", artist="Arijit")
+            def _fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"OggS" + b"0" * 20480)
+                return SimpleNamespace(returncode=0, stderr="")
 
-        mock_probe.assert_not_called()
-        self.assertIsNotNone(out)
-        self.assertTrue(out.endswith(".m4a"))
-        self.assertEqual(len(captured_cmds), 1)
-        cmd_str = " ".join(captured_cmds[0])
-        self.assertIn("-c:a aac", cmd_str)
-        self.assertIn(config.AUDIO_BITRATE, cmd_str)
-        self.assertIn("48000", cmd_str)
-        self.assertIn("-movflags +faststart", cmd_str)
-        self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
-        self.assertIn("alimiter=", cmd_str)
-        self.assertIn("aresample=48000", cmd_str)
-        self.assertIn("equalizer=", cmd_str)
+            with patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
+                 patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+                 patch.object(yt_inst, "_probe_audio_sync", side_effect=AssertionError("ffprobe should be skipped")) as mock_probe, \
+                 patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+                out = yt_inst._extract_audio_sync(str(src), "eqProbeVid1", title="Sad Song", artist="Arijit")
+
+            mock_probe.assert_not_called()
+            self.assertIsNotNone(out)
+            self.assertTrue(out.endswith(".m4a"))
+            self.assertEqual(len(captured_cmds), 1)
+            cmd_str = " ".join(captured_cmds[0])
+            self.assertIn("-c:a aac", cmd_str)
+            self.assertIn(config.AUDIO_BITRATE, cmd_str)
+            self.assertIn("48000", cmd_str)
+            self.assertIn("-movflags +faststart", cmd_str)
+            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
+            self.assertIn("alimiter=", cmd_str)
+            self.assertIn("aresample=48000", cmd_str)
+            self.assertIn("equalizer=", cmd_str)
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
     async def test_replay_reresolves_missing_local_file(self):
         chat_id = -100777222111
@@ -770,42 +779,42 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
         fresh_cfg = Config()
         self.assertEqual(fresh_cfg.AUDIO_BITRATE, "256k")
-        yt_inst = YouTube()
-        src = self.tmp_path / "spotify_in.webm"
-        src.write_bytes(b"12345")
-        captured_cmds = []
-
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            Path(cmd[-1]).write_bytes(b"ftypM4A" + b"0" * 20480)
-            return SimpleNamespace(returncode=0, stderr="")
-
-        with patch.object(config, "AUDIO_BITRATE", "256k"), \
-             patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
-             patch.object(config, "AUDIO_PEAK_PROTECT", True), \
-             patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
-            out = yt_inst._extract_audio_sync(str(src), "spotVid0001", title="Romantic Song", artist="Atif")
-
-        self.assertIsNotNone(out)
-        self.assertTrue(out.endswith(".m4a"))
-        cmd_str = " ".join(captured_cmds[0])
-        self.assertIn("-c:a aac", cmd_str)
-        self.assertIn("-threads 1", cmd_str)
-        self.assertIn("-filter_threads 1", cmd_str)
-        self.assertIn("-b:a 256k", cmd_str)
-        self.assertIn("-ar 48000", cmd_str)
-        self.assertIn("-ac 2", cmd_str)
-        self.assertIn("-movflags +faststart", cmd_str)
-        self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
-        self.assertIn("alimiter=limit=0.95:attack=5:release=50", cmd_str)
-        self.assertIn("aresample=48000", cmd_str)
-
-        # Backwards compatibility: .opus fallback when .m4a absent, .m4a preferred when both exist
         orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
         cache_dir = self.tmp_path / "compat_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         _media_cache.CACHE_AUDIO_DIR = cache_dir
         try:
+            yt_inst = YouTube()
+            src = self.tmp_path / "spotify_in.webm"
+            src.write_bytes(b"12345")
+            captured_cmds = []
+
+            def _fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"ftypM4A" + b"0" * 20480)
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch.object(config, "AUDIO_BITRATE", "256k"), \
+                 patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
+                 patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+                 patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+                out = yt_inst._extract_audio_sync(str(src), "spotVid0001", title="Romantic Song", artist="Atif")
+
+            self.assertIsNotNone(out)
+            self.assertTrue(out.endswith(".m4a"))
+            cmd_str = " ".join(captured_cmds[0])
+            self.assertIn("-c:a aac", cmd_str)
+            self.assertIn("-threads 1", cmd_str)
+            self.assertIn("-filter_threads 1", cmd_str)
+            self.assertIn("-b:a 256k", cmd_str)
+            self.assertIn("-ar 48000", cmd_str)
+            self.assertIn("-ac 2", cmd_str)
+            self.assertIn("-movflags +faststart", cmd_str)
+            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
+            self.assertIn("alimiter=limit=0.95:attack=5:release=50", cmd_str)
+            self.assertIn("aresample=48000", cmd_str)
+
+            # Backwards compatibility: .opus fallback when .m4a absent, .m4a preferred when both exist
             opus_old = cache_dir / "compat00001.opus"
             opus_old.write_bytes(b"OggS" + b"1" * 20000)
             self.assertEqual(_media_cache.find_cached_audio_on_disk("compat00001"), str(opus_old))
@@ -990,6 +999,102 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         deltas = [play_timestamps[i + 1] - play_timestamps[i] for i in range(len(play_timestamps) - 1)]
         for delta in deltas:
             self.assertGreaterEqual(delta, 0.045)
+
+    async def test_extract_audio_sync_skips_ffmpeg_when_m4a_exists_and_strips_metadata(self):
+        from violetmusic.helpers import _media_cache
+
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "post_opt_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            vid = "existM4a001"
+            existing_out = cache_dir / f"{vid}.m4a"
+            existing_out.write_bytes(b"ftypM4A" + b"e" * 20000)
+            redundant_src = self.tmp_path / f"{vid}.webm"
+            redundant_src.write_bytes(b"webm_dummy")
+
+            yt_inst = YouTube()
+            with patch("violetmusic.core.youtube.subprocess.run", side_effect=AssertionError("FFmpeg should be skipped")):
+                res = yt_inst._extract_audio_sync(str(redundant_src), vid, title="Already Mastered")
+            self.assertEqual(res, str(existing_out))
+            self.assertFalse(redundant_src.exists())
+
+            fresh_vid = "freshMeta01"
+            fresh_src = self.tmp_path / f"{fresh_vid}.webm"
+            fresh_src.write_bytes(b"webm_dummy_2")
+            captured = []
+
+            def _fake_run(cmd, **kwargs):
+                captured.append(cmd)
+                Path(cmd[-1]).write_bytes(b"ftypM4A" + b"f" * 20000)
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch.object(config, "AUDIO_BITRATE", "256k"), \
+                 patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
+                 patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+                 patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+                out2 = yt_inst._extract_audio_sync(str(fresh_src), fresh_vid, title="Balanced Song")
+
+            self.assertEqual(out2, str(cache_dir / f"{fresh_vid}.m4a"))
+            cmd_str = " ".join(captured[0])
+            self.assertIn("-sn -dn -map_metadata -1", cmd_str)
+            self.assertIn("-threads 1", cmd_str)
+            self.assertIn("-filter_threads 1", cmd_str)
+            self.assertIn("-c:a aac", cmd_str)
+            self.assertIn("-b:a 256k", cmd_str)
+            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
+            self.assertIn("alimiter=", cmd_str)
+            self.assertIn("aresample=48000", cmd_str)
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+    async def test_low_priority_extract_and_prefetch_defer_during_playback_transition(self):
+        import asyncio
+        import importlib
+        import sys
+        from violetmusic.core import perf
+
+        orig_misc = sys.modules.get("violetmusic.plugins.misc")
+        if orig_misc is None or not hasattr(orig_misc, "_prefetch_upcoming"):
+            sys.modules.pop("violetmusic.plugins.misc", None)
+            misc_plugin = importlib.import_module("violetmusic.plugins.misc")
+        else:
+            misc_plugin = orig_misc
+
+        try:
+            yt_inst = YouTube()
+            events: list[str] = []
+
+            def _fake_sync(source_path, video_id, title="", artist=""):
+                events.append("extract_started")
+                return str(self.tmp_path / f"{video_id}.m4a")
+
+            chat_id = -100777888001
+            await db.add_call(chat_id)
+            queue.clear(chat_id)
+            queue.add(chat_id, Track(id="currPlay001", title="Current", file_path="curr.m4a"))
+            queue.add(chat_id, Track(id="nextPref002", title="Next Prefetch"))
+
+            with patch.object(yt_inst, "_extract_audio_sync", side_effect=_fake_sync), \
+                 patch.object(misc_plugin.anon, "resolve_playable_path", new_callable=AsyncMock, side_effect=lambda *a, **kw: events.append("prefetch_started") or "pref.m4a"):
+                async with perf.playback_transition():
+                    events.append("transition_start")
+                    ext_task = asyncio.create_task(
+                        yt_inst._extract_audio("in.webm", "lowExt001", priority=perf.PRIORITY_LOW)
+                    )
+                    pref_task = asyncio.create_task(misc_plugin._prefetch_upcoming(chat_id, lookahead=1))
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(events, ["transition_start"])
+                    events.append("transition_end")
+                await asyncio.gather(ext_task, pref_task)
+
+            self.assertEqual(events[:2], ["transition_start", "transition_end"])
+            self.assertIn("extract_started", events[2:])
+            self.assertIn("prefetch_started", events[2:])
+        finally:
+            if orig_misc is not None and sys.modules.get("violetmusic.plugins.misc") is not orig_misc:
+                sys.modules["violetmusic.plugins.misc"] = orig_misc
 
 
 if __name__ == "__main__":

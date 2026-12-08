@@ -8,9 +8,9 @@ import asyncio
 from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, config, db, lang, logger, queue, tasks, userbot, yt
-from violetmusic.core.perf import spawn_tracked_task
+from violetmusic.core.perf import spawn_tracked_task, wait_for_playback_idle
 from violetmusic.helpers import buttons, utils
-from violetmusic.helpers._media_cache import media_cache_cleanup_loop
+from violetmusic.helpers._media_cache import find_cached_audio_on_disk, media_cache_cleanup_loop
 
 
 _prefetch_tasks: dict[int, asyncio.Task] = {}
@@ -38,6 +38,12 @@ async def _prefetch_upcoming(chat_id: int, lookahead: int = 1) -> None:
                 break
             if not track or track.file_path or not track.id or track.user == "✨ Autoplay":
                 continue
+            if disk_cached := find_cached_audio_on_disk(track.id):
+                track.file_path = disk_cached
+                continue
+            await wait_for_playback_idle(timeout=4.0)
+            if not await db.get_call(chat_id):
+                break
             try:
                 local_path = await anon.resolve_playable_path(
                     track, use_prefetch_sem=True

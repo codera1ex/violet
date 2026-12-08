@@ -827,6 +827,24 @@ class YouTube:
         out_path = CACHE_AUDIO_DIR / f"{video_id}.m4a"
         tmp_path = CACHE_AUDIO_DIR / f"{video_id}.tmp.m4a"
 
+        try:
+            src_resolved = Path(source_path).resolve()
+            out_resolved = out_path.resolve()
+        except OSError:
+            src_resolved = None
+            out_resolved = None
+
+        if out_path.is_file() and out_path.stat().st_size > 10240:
+            if src_resolved and out_resolved and src_resolved != out_resolved:
+                try:
+                    from violetmusic import anon
+
+                    if not anon.is_file_in_use(source_path) and os.path.isfile(source_path):
+                        os.remove(source_path)
+                except OSError:
+                    pass
+            return str(out_path)
+
         can_stream_copy = False
         if not config.AUDIO_PEAK_PROTECT and not config.AUDIO_VIBE_ENHANCE:
             probe = self._probe_audio_sync(source_path)
@@ -852,6 +870,10 @@ class YouTube:
                 "-i",
                 source_path,
                 "-vn",
+                "-sn",
+                "-dn",
+                "-map_metadata",
+                "-1",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -970,6 +992,9 @@ class YouTube:
         task = self._inflight_extractions.get(video_id)
         if task is None or task.done():
             async def _run_extract() -> str | None:
+                if priority >= PRIORITY_LOW:
+                    await wait_for_playback_idle(timeout=4.0)
+                    await asyncio.sleep(0)
                 async with MEDIA_SCHEDULER.slot(priority=priority):
                     async with FFMPEG_TRANS_SEM:
                         return await asyncio.to_thread(
