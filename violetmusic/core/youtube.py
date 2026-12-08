@@ -773,11 +773,24 @@ class YouTube:
             return None
 
     @staticmethod
+    def _yt_extractor_args(cookie: str | None) -> dict:
+        yt_clients = (
+            ["tv", "web_safari", "default"]
+            if cookie
+            else ["android_vr", "android", "web_safari"]
+        )
+        return {
+            "youtube": {
+                "player_client": yt_clients,
+                "skip": ["dash", "translated_subs"],
+            }
+        }
+
+    @staticmethod
     def get_eq_profile(title: str = "", artist: str = "") -> tuple[str, list[str]]:
         mood = YouTube.detect_mood(f"{title} {artist}".strip())
         spotify_pure_chain = (
             "highpass=f=28",
-            "loudnorm=I=-14:TP=-1.0:LRA=11",
             "alimiter=limit=0.891:attack=5:release=50",
         )
         profiles: dict[str, tuple[str, ...]] = {
@@ -866,10 +879,9 @@ class YouTube:
                     filters.extend(
                         f
                         for f in mood_filters
-                        if not f.startswith(("loudnorm=", "alimiter=", "aresample="))
+                        if not f.startswith(("equalizer=", "loudnorm=", "alimiter=", "aresample="))
                     )
                 if config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT:
-                    filters.append("loudnorm=I=-14:TP=-1.0:LRA=11")
                     filters.append("alimiter=limit=0.891:attack=5:release=50")
                     filters.append(f"aresample={config.AUDIO_SAMPLE_RATE}")
                 if filters:
@@ -1029,11 +1041,12 @@ class YouTube:
             "skip_download": True,
             "no_warnings": True,
             "source_address": "0.0.0.0",
-            "socket_timeout": 8,
+            "socket_timeout": 5,
             "extractor_retries": 1,
             "retries": 1,
             "nocheckcertificate": True,
             "cookiefile": cookie,
+            "extractor_args": self._yt_extractor_args(cookie),
             "format": (
                 "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)/best[height<=?720]"
                 if video
@@ -1597,12 +1610,7 @@ class YouTube:
                 ydl_opts = {
                     **base_opts,
                     "format": "bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio[acodec!*=iamf]/bestaudio",
-                    "extractor_args": {
-                        "youtube": {
-                            "player_client": ["android_vr", "web_safari", "default"],
-                            "skip": ["dash", "hls"],
-                        }
-                    },
+                    "extractor_args": self._yt_extractor_args(cookie),
                 }
 
             extracted_meta: dict = {"title": title, "artist": artist, "duration": duration}

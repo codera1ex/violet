@@ -454,9 +454,9 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("48000", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
             self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
             self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertNotIn("loudnorm=", cmd_str)
             self.assertNotIn("equalizer=", cmd_str)
         finally:
             _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
@@ -812,9 +812,9 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-ac 2", cmd_str)
             self.assertIn("-movflags +faststart", cmd_str)
             self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
             self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertNotIn("loudnorm=", cmd_str)
             self.assertNotIn("equalizer=", cmd_str)
 
             # Backwards compatibility: .opus fallback when .m4a absent, .m4a preferred when both exist
@@ -1047,9 +1047,10 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("-c:a aac", cmd_str)
             self.assertIn("-b:a 192k", cmd_str)
             self.assertIn("highpass=f=28", cmd_str)
-            self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
             self.assertIn("alimiter=limit=0.891:attack=5:release=50", cmd_str)
             self.assertIn("aresample=48000", cmd_str)
+            self.assertNotIn("loudnorm=", cmd_str)
+            self.assertNotIn("equalizer=", cmd_str)
         finally:
             _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
@@ -1099,6 +1100,45 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         finally:
             if orig_misc is not None and sys.modules.get("violetmusic.plugins.misc") is not orig_misc:
                 sys.modules["violetmusic.plugins.misc"] = orig_misc
+
+    async def test_yt_extractor_args_lean_clients_and_slow_tgcalls_play_warning(self):
+        args_nocookie = YouTube._yt_extractor_args(None)["youtube"]
+        self.assertEqual(args_nocookie["player_client"], ["android_vr", "android", "web_safari"])
+        self.assertNotIn("hls", args_nocookie["skip"])
+
+        args_cookie = YouTube._yt_extractor_args("cookies.txt")["youtube"]
+        self.assertEqual(args_cookie["player_client"], ["tv", "web_safari", "default"])
+        self.assertNotIn("hls", args_cookie["skip"])
+
+        chat_id = -100777999001
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        m4a_file = self.tmp_path / "slow_tgcalls.m4a"
+        m4a_file.write_bytes(b"ftypM4A" + b"s" * 20480)
+        track = Track(id="slowTg00001", title="Slow Spike", file_path=str(m4a_file), duration="2:00")
+        queue.add(chat_id, track)
+
+        calls = TgCall()
+        fake_msg = SimpleNamespace(id=707)
+        t_now = 100.0
+
+        async def _slow_play(**kwargs):
+            nonlocal t_now
+            t_now += 0.65
+
+        fake_client = SimpleNamespace(play=AsyncMock(side_effect=_slow_play))
+        fake_ub = SimpleNamespace(resolve_peer=AsyncMock())
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client), \
+             patch("violetmusic.core.calls.db.get_client", new_callable=AsyncMock, return_value=fake_ub), \
+             patch("violetmusic.core.calls.time.perf_counter", side_effect=lambda: t_now), \
+             patch("violetmusic.core.calls.logger.warning") as mock_warn:
+            await calls.play_media(chat_id, fake_msg, track)
+
+        fake_ub.resolve_peer.assert_awaited_once_with(chat_id)
+        self.assertIn(chat_id, calls._assistant_member_chats)
+        warn_msgs = [str(call.args[0]) for call in mock_warn.call_args_list]
+        self.assertTrue(any("Slow tgcalls_play detected" in msg for msg in warn_msgs))
 
 
 if __name__ == "__main__":

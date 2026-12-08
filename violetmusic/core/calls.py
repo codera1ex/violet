@@ -760,6 +760,14 @@ class TgCall(PyTgCalls):
                 if self.get_generation(chat_id) != expected_gen:
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
+                if chat_id not in self._assistant_member_chats:
+                    try:
+                        ub = await db.get_client(chat_id)
+                        if ub and hasattr(ub, "resolve_peer"):
+                            await ub.resolve_peer(chat_id)
+                            self._assistant_member_chats.add(chat_id)
+                    except Exception:
+                        pass
                 async with playback_transition():
                     await self._pace_tgcalls_play(client)
                     t_tgcalls = time.perf_counter()
@@ -771,6 +779,14 @@ class TgCall(PyTgCalls):
                             config=types.GroupCallConfig(auto_start=False),
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
+                        if tgcalls_play_ms > 500.0:
+                            logger.warning(
+                                "Slow tgcalls_play detected chat=%s id=%s source=%s elapsed=%.0fms",
+                                chat_id,
+                                media.id,
+                                source_label,
+                                tgcalls_play_ms,
+                            )
                     except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
                         self._release_playback_file(chat_id)
                         raise
@@ -805,6 +821,14 @@ class TgCall(PyTgCalls):
                             config=types.GroupCallConfig(auto_start=False),
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
+                        if tgcalls_play_ms > 500.0:
+                            logger.warning(
+                                "Slow tgcalls_play detected chat=%s id=%s source=%s elapsed=%.0fms",
+                                chat_id,
+                                media.id,
+                                source_label,
+                                tgcalls_play_ms,
+                            )
             self._assistant_vc_connected.add(chat_id)
             record_metric("vc_join_ms", tgcalls_play_ms)
             if cmd_start_ts is not None:
