@@ -58,6 +58,8 @@ class TgCall(PyTgCalls):
         self._tgcalls_pace_lock: asyncio.Lock | None = None
         self._tgcalls_pace_loop: asyncio.AbstractEventLoop | None = None
         self._last_tgcalls_play_ts: dict[int, float] = {}
+        self.TG_CACHE_DL_TIMEOUT = 4.5
+        self.TG_CACHE_PREFETCH_DL_TIMEOUT = 8.0
 
     async def _pace_tgcalls_play(self, client, min_interval: float = 0.06) -> None:
         loop = asyncio.get_running_loop()
@@ -539,6 +541,7 @@ class TgCall(PyTgCalls):
         if not media.video:
             from violetmusic.helpers._media_cache import (
                 CACHE_AUDIO_DIR,
+                cleanup_partial_media_file,
                 find_cached_audio_on_disk,
                 get_tg_cached_audio,
                 get_valid_cached_audio,
@@ -579,26 +582,43 @@ class TgCall(PyTgCalls):
                 row_mime = (tg_row.get("media_type") or "").lower()
                 ext = ".opus" if "opus" in row_mime else ".m4a"
                 target_path = CACHE_AUDIO_DIR / f"{media.id}{ext}"
+                dl_timeout = (
+                    self.TG_CACHE_PREFETCH_DL_TIMEOUT
+                    if use_prefetch_sem
+                    else self.TG_CACHE_DL_TIMEOUT
+                )
                 downloaded = None
+                timed_out = False
+
+                async def _download_from_tg() -> str | None:
+                    res = None
+                    tg_chat_id = tg_row.get("tg_chat_id")
+                    tg_msg_id = tg_row.get("tg_message_id")
+                    if tg_chat_id and tg_msg_id and hasattr(app, "get_messages"):
+                        try:
+                            msg_obj = await app.get_messages(tg_chat_id, tg_msg_id)
+                            if msg_obj and getattr(msg_obj, "audio", None):
+                                res = await app.download_media(
+                                    msg_obj,
+                                    file_name=str(target_path),
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            res = None
+                    if not res and tg_row.get("tg_file_id"):
+                        res = await app.download_media(
+                            tg_row["tg_file_id"],
+                            file_name=str(target_path),
+                        )
+                    return res
+
                 try:
                     async with MEDIA_SCHEDULER.slot(priority=PRIORITY_MEDIUM):
-                        tg_chat_id = tg_row.get("tg_chat_id")
-                        tg_msg_id = tg_row.get("tg_message_id")
-                        if tg_chat_id and tg_msg_id and hasattr(app, "get_messages"):
-                            try:
-                                msg_obj = await app.get_messages(tg_chat_id, tg_msg_id)
-                                if msg_obj and getattr(msg_obj, "audio", None):
-                                    downloaded = await app.download_media(
-                                        msg_obj,
-                                        file_name=str(target_path),
-                                    )
-                            except Exception:
-                                downloaded = None
-                        if not downloaded and tg_row.get("tg_file_id"):
-                            downloaded = await app.download_media(
-                                tg_row["tg_file_id"],
-                                file_name=str(target_path),
-                            )
+                        downloaded = await asyncio.wait_for(
+                            _download_from_tg(),
+                            timeout=dl_timeout,
+                        )
                     if (
                         downloaded
                         and os.path.isfile(downloaded)
@@ -617,14 +637,29 @@ class TgCall(PyTgCalls):
                             elapsed,
                         )
                         return str(downloaded)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    await asyncio.to_thread(cleanup_partial_media_file, target_path)
+                    logger.warning(
+                        "tg_cache_timeout id=%s timeout=%.1fs elapsed=%.0fms; falling back to disk_dl",
+                        media.id,
+                        dl_timeout,
+                        (time.perf_counter() - t0) * 1000,
+                    )
+                except asyncio.CancelledError:
+                    await asyncio.to_thread(cleanup_partial_media_file, target_path)
+                    raise
                 except Exception as ex:
+                    await asyncio.to_thread(cleanup_partial_media_file, target_path)
                     logger.debug(
                         "TG cache download failed for %s: %s",
                         media.id,
                         sanitize_error(ex),
                     )
-                await invalidate_tg_cached_audio(media.id)
-                record_cache_invalidation()
+                if not timed_out:
+                    await asyncio.to_thread(cleanup_partial_media_file, target_path)
+                    await invalidate_tg_cached_audio(media.id)
+                    record_cache_invalidation()
 
             # Tier 3: Assistant (userbot) storage channel fallback on SQLite miss
             if assistant_path := await yt.search_assistant_storage_channel(
@@ -718,6 +753,30 @@ class TgCall(PyTgCalls):
             )
             return await self.play_next(chat_id, allow_autoplay=False)
 
+        def _warn_if_slow_tgcalls_play(
+            src_label: str, was_active: bool, qual_name: str, elapsed_ms: float
+        ) -> None:
+            if elapsed_ms > 500.0:
+                logger.warning(
+                    "Slow tgcalls_play detected chat=%s id=%s state=%s source=%s quality=%s elapsed=%.0fms",
+                    chat_id,
+                    media.id,
+                    "active_switch" if was_active else "cold_join",
+                    src_label,
+                    qual_name,
+                    elapsed_ms,
+                )
+
+        quality_name = str(
+            getattr(config, "VC_AUDIO_QUALITY", "HIGH") or "HIGH"
+        ).strip().upper()
+        audio_quality = getattr(
+            types.AudioQuality, quality_name, types.AudioQuality.HIGH
+        )
+        effective_quality_name = (
+            quality_name if hasattr(types.AudioQuality, quality_name) else "HIGH"
+        )
+
         def _build_stream(path: str, remote_flag: bool) -> types.MediaStream:
             ff_parts = []
             if seek_time > 1:
@@ -728,12 +787,6 @@ class TgCall(PyTgCalls):
                 )
             else:
                 ff_parts.append("-probesize 65536 -analyzeduration 250000")
-            quality_name = str(
-                getattr(config, "VC_AUDIO_QUALITY", "HIGH") or "HIGH"
-            ).strip().upper()
-            audio_quality = getattr(
-                types.AudioQuality, quality_name, types.AudioQuality.HIGH
-            )
             return types.MediaStream(
                 media_path=path,
                 audio_parameters=audio_quality,
@@ -760,7 +813,8 @@ class TgCall(PyTgCalls):
                 if self.get_generation(chat_id) != expected_gen:
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
-                if chat_id not in self._assistant_member_chats:
+                was_connected = chat_id in self._assistant_vc_connected
+                if not was_connected and chat_id not in self._assistant_member_chats:
                     try:
                         ub = await db.get_client(chat_id)
                         if ub and hasattr(ub, "resolve_peer"):
@@ -769,7 +823,8 @@ class TgCall(PyTgCalls):
                     except Exception:
                         pass
                 async with playback_transition():
-                    await self._pace_tgcalls_play(client)
+                    if not (was_connected and seek_time > 0):
+                        await self._pace_tgcalls_play(client)
                     t_tgcalls = time.perf_counter()
                     self._acquire_playback_file(chat_id, media.file_path)
                     try:
@@ -779,14 +834,9 @@ class TgCall(PyTgCalls):
                             config=types.GroupCallConfig(auto_start=False),
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
-                        if tgcalls_play_ms > 500.0:
-                            logger.warning(
-                                "Slow tgcalls_play detected chat=%s id=%s source=%s elapsed=%.0fms",
-                                chat_id,
-                                media.id,
-                                source_label,
-                                tgcalls_play_ms,
-                            )
+                        _warn_if_slow_tgcalls_play(
+                            source_label, was_connected, effective_quality_name, tgcalls_play_ms
+                        )
                     except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
                         self._release_playback_file(chat_id)
                         raise
@@ -821,14 +871,9 @@ class TgCall(PyTgCalls):
                             config=types.GroupCallConfig(auto_start=False),
                         )
                         tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
-                        if tgcalls_play_ms > 500.0:
-                            logger.warning(
-                                "Slow tgcalls_play detected chat=%s id=%s source=%s elapsed=%.0fms",
-                                chat_id,
-                                media.id,
-                                source_label,
-                                tgcalls_play_ms,
-                            )
+                        _warn_if_slow_tgcalls_play(
+                            source_label, was_connected, effective_quality_name, tgcalls_play_ms
+                        )
             self._assistant_vc_connected.add(chat_id)
             record_metric("vc_join_ms", tgcalls_play_ms)
             if cmd_start_ts is not None:

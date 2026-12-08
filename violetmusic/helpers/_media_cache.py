@@ -45,6 +45,12 @@ def _safe_remove_sync(file_path: str | Path) -> bool:
     return False
 
 
+def cleanup_partial_media_file(target_path: str | Path) -> None:
+    p = Path(target_path)
+    _safe_remove_sync(p)
+    _safe_remove_sync(Path(f"{p}.temp"))
+
+
 def _file_valid_sync(file_path: str) -> tuple[bool, int]:
     if not _is_safe_cache_file(file_path):
         return False, 0
@@ -148,7 +154,7 @@ async def save_tg_cached_audio(
     tg_message_id: int,
     title: str = "",
     duration: int = 0,
-    media_type: str = "audio/opus",
+    media_type: str = "audio/mp4",
 ) -> None:
     await db.save_tg_cached_audio(
         video_id,

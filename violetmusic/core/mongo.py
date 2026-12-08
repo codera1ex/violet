@@ -846,7 +846,7 @@ class Database:
         tg_message_id: int,
         title: str = "",
         duration: int = 0,
-        media_type: str = "audio/opus",
+        media_type: str = "audio/mp4",
     ) -> None:
         def _q(
             conn: sqlite3.Connection,
@@ -894,7 +894,7 @@ class Database:
                         now,
                         t,
                         int(dur or 0),
-                        mtype or "audio/opus",
+                        mtype or "audio/mp4",
                     ),
                 )
                 conn.commit()

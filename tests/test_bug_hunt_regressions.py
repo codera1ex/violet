@@ -1140,6 +1140,81 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         warn_msgs = [str(call.args[0]) for call in mock_warn.call_args_list]
         self.assertTrue(any("Slow tgcalls_play detected" in msg for msg in warn_msgs))
 
+    async def test_slow_tg_cache_download_times_out_cleans_partial_preserves_row_and_falls_back_to_disk_dl(self):
+        import asyncio
+        from violetmusic.helpers import _media_cache
+
+        vid = "slowTgHit01"
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "tg_timeout_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            await db.save_tg_cached_audio(vid, "FID_SLOW", -1001, 55, title="Slow TG Cache", duration=180)
+            partial_file = cache_dir / f"{vid}.m4a"
+            partial_temp = cache_dir / f"{vid}.m4a.temp"
+            cold_file = self.tmp_path / f"{vid}_cold.m4a"
+            cold_file.write_bytes(b"ftypM4A" + b"c" * 20480)
+
+            async def _stalling_download(*args, file_name=None, **kwargs):
+                Path(file_name).write_bytes(b"partial")
+                Path(f"{file_name}.temp").write_bytes(b"temp")
+                await asyncio.sleep(1.0)
+                return file_name
+
+            calls = TgCall()
+            calls.TG_CACHE_DL_TIMEOUT = 0.05
+            track = Track(id=vid, title="Slow TG Cache", duration_sec=180, video=False)
+
+            with patch("violetmusic.core.calls.app.get_messages", new_callable=AsyncMock, side_effect=RuntimeError("skip msg"), create=True), \
+                 patch("violetmusic.core.calls.app.download_media", side_effect=_stalling_download, create=True), \
+                 patch("violetmusic.core.calls.yt.search_assistant_storage_channel", new_callable=AsyncMock, return_value=None), \
+                 patch("violetmusic.core.calls.yt.prepare_progressive_or_full", new_callable=AsyncMock, return_value=(str(cold_file), False)) as mock_cold:
+                resolved = await calls.resolve_playable_path(track)
+
+            self.assertEqual(resolved, str(cold_file))
+            mock_cold.assert_awaited_once()
+            self.assertFalse(partial_file.exists())
+            self.assertFalse(partial_temp.exists())
+            # Timeout must NOT wipe valid SQLite cloud metadata
+            self.assertIsNotNone(await _media_cache.get_tg_cached_audio(vid))
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+    async def test_tgcalls_play_active_switch_skips_resolve_and_seek_skips_pace(self):
+        chat_id = -100777999002
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        m4a_file = self.tmp_path / "active_switch.m4a"
+        m4a_file.write_bytes(b"ftypM4A" + b"a" * 20480)
+        track = Track(id="actSw000001", title="Active Switch", file_path=str(m4a_file), duration="2:00")
+        queue.add(chat_id, track)
+
+        calls = TgCall()
+        calls._assistant_vc_connected.add(chat_id)
+        t_now = 200.0
+
+        async def _slow_seek_play(**kwargs):
+            nonlocal t_now
+            t_now += 0.60
+
+        fake_client = SimpleNamespace(play=AsyncMock(side_effect=_slow_seek_play))
+        fake_ub = SimpleNamespace(resolve_peer=AsyncMock())
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client), \
+             patch("violetmusic.core.calls.db.get_client", new_callable=AsyncMock, return_value=fake_ub), \
+             patch.object(calls, "_pace_tgcalls_play", new_callable=AsyncMock) as mock_pace, \
+             patch("violetmusic.core.calls.time.perf_counter", side_effect=lambda: t_now), \
+             patch("violetmusic.core.calls.logger.warning") as mock_warn:
+            await calls.play_media(chat_id, SimpleNamespace(id=808), track, seek_time=30)
+
+        fake_ub.resolve_peer.assert_not_awaited()
+        mock_pace.assert_not_awaited()
+        slow_calls = [call for call in mock_warn.call_args_list if "Slow tgcalls_play detected" in str(call.args[0])]
+        self.assertEqual(len(slow_calls), 1)
+        self.assertEqual(slow_calls[0].args[3], "active_switch")
+        self.assertEqual(slow_calls[0].args[5], "HIGH")
+
 
 if __name__ == "__main__":
     unittest.main()

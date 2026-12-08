@@ -1247,8 +1247,12 @@ class YouTube:
         audio_fname = (getattr(audio_obj, "file_name", None) or "").lower()
         ext = ".opus" if ("opus" in audio_mime or audio_fname.endswith(".opus")) else ".m4a"
         target_path = CACHE_AUDIO_DIR / f"{video_id}{ext}"
+        from violetmusic.helpers._media_cache import cleanup_partial_media_file
         try:
-            downloaded = await ub.download_media(matched_msg, file_name=str(target_path))
+            downloaded = await asyncio.wait_for(
+                ub.download_media(matched_msg, file_name=str(target_path)),
+                timeout=4.5,
+            )
             if downloaded and os.path.isfile(downloaded) and os.path.getsize(downloaded) > 10240:
                 await save_tg_cached_audio(
                     video_id=video_id,
@@ -1261,7 +1265,14 @@ class YouTube:
                 )
                 logger.info("assistant_storage_hit ok id=%s msg_id=%s", video_id, matched_msg.id)
                 return str(downloaded)
+        except asyncio.TimeoutError:
+            await asyncio.to_thread(cleanup_partial_media_file, target_path)
+            logger.debug("Assistant storage download timed out for %s", video_id)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(cleanup_partial_media_file, target_path)
+            raise
         except Exception as ex:
+            await asyncio.to_thread(cleanup_partial_media_file, target_path)
             logger.debug("Assistant storage download failed for %s: %s", video_id, sanitize_error(ex))
         return None
 
