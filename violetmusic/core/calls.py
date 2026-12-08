@@ -18,6 +18,10 @@ from pytgcalls.pytgcalls_session import PyTgCallsSession
 from violetmusic import (app, config, db, lang, logger,
                    queue, userbot, yt)
 from violetmusic.core.perf import (
+    MEDIA_SCHEDULER,
+    PRIORITY_HIGH,
+    PRIORITY_LOW,
+    PRIORITY_MEDIUM,
     record_cache_hit,
     record_cache_invalidation,
     record_cache_miss,
@@ -161,8 +165,80 @@ class TgCall(PyTgCalls):
     def schedule_autoplay_prefetch(
         self, chat_id: int, current_media: Media | Track
     ) -> None:
-        # Autoplay pre-staging disabled to protect VPS bandwidth and IP reputation.
-        return
+        if not current_media or not current_media.id or not current_media.title:
+            return
+        if self._consecutive_autoplay[chat_id] >= getattr(config, "AUTOPLAY_MAX_CONSECUTIVE", 15):
+            return
+        existing = self._autoplay_prefetch_tasks.get(chat_id)
+        if existing is not None and not existing.done():
+            return
+
+        expected_gen = self.get_generation(chat_id)
+
+        async def _prefetch_autoplay() -> None:
+            try:
+                if not await self._has_human_listeners(chat_id):
+                    return
+                if not await db.get_autoplay(chat_id):
+                    return
+                candidates = await yt.search_related_candidates(
+                    video_id=current_media.id or "",
+                    title=current_media.title or "",
+                    channel_name=getattr(current_media, "channel_name", None),
+                    exclude_ids=set(self._history[chat_id]),
+                    exclude_titles=set(self._title_history[chat_id]),
+                    video=current_media.video,
+                    max_candidates=2,
+                )
+                if not candidates or self.get_generation(chat_id) != expected_gen:
+                    return
+
+                # Stage A: Lightweight cache lookup first (Local Disk -> SQLite -> Assistant fallback)
+                for cand in candidates:
+                    cached_path = await self.resolve_playable_path(cand, cache_only=True)
+                    if self.get_generation(chat_id) != expected_gen:
+                        return
+                    if cached_path:
+                        cand.file_path = cached_path
+                        self._staged_autoplay[chat_id] = cand
+                        logger.info(
+                            "Autoplay Stage A cache-staged chat=%s id=%s",
+                            chat_id,
+                            cand.id,
+                        )
+                        return
+
+                # Stage B: Uncached -> deferred Priority 2 (LOW) background transcode
+                top_cand = candidates[0]
+                prepared = await self.resolve_playable_path(
+                    top_cand,
+                    use_prefetch_sem=True,
+                    priority=PRIORITY_LOW,
+                )
+                if self.get_generation(chat_id) != expected_gen:
+                    return
+                if prepared:
+                    top_cand.file_path = prepared
+                    self._staged_autoplay[chat_id] = top_cand
+                    logger.info(
+                        "Autoplay Stage B prepared chat=%s id=%s",
+                        chat_id,
+                        top_cand.id,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Autoplay prefetch error in chat=%s: %s", chat_id, sanitize_error(ex))
+
+        task = spawn_tracked_task(_prefetch_autoplay(), name=f"ap_prefetch:{chat_id}")
+        self._autoplay_prefetch_tasks[chat_id] = task
+        task.add_done_callback(
+            lambda done_t, cid=chat_id: (
+                self._autoplay_prefetch_tasks.pop(cid, None)
+                if self._autoplay_prefetch_tasks.get(cid) is done_t
+                else None
+            )
+        )
 
     def clear_skip_votes(self, chat_id: int) -> None:
         self._skip_votes.pop(chat_id, None)
@@ -245,7 +321,11 @@ class TgCall(PyTgCalls):
     ensure_assistant_ready = prewarm_call
 
     async def resolve_playable_path(
-        self, media: Media | Track, use_prefetch_sem: bool = False
+        self,
+        media: Media | Track,
+        use_prefetch_sem: bool = False,
+        priority: int | None = None,
+        cache_only: bool = False,
     ) -> str | None:
         t0 = time.perf_counter()
         if media.file_path:
@@ -289,16 +369,31 @@ class TgCall(PyTgCalls):
                 )
                 return cached
 
-            # Tier 2: Telegram Storage Channel file_id hit (zero YouTube extraction)
+            # Tier 2: SQLite -> Telegram Storage recovery (Priority 1 MEDIUM)
             tg_row = await get_tg_cached_audio(media.id)
-            if tg_row and tg_row.get("tg_file_id"):
+            if tg_row and (tg_row.get("tg_file_id") or (tg_row.get("tg_chat_id") and tg_row.get("tg_message_id"))):
                 CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
                 target_path = CACHE_AUDIO_DIR / f"{media.id}.opus"
+                downloaded = None
                 try:
-                    downloaded = await app.download_media(
-                        tg_row["tg_file_id"],
-                        file_name=str(target_path),
-                    )
+                    async with MEDIA_SCHEDULER.slot(priority=PRIORITY_MEDIUM):
+                        tg_chat_id = tg_row.get("tg_chat_id")
+                        tg_msg_id = tg_row.get("tg_message_id")
+                        if tg_chat_id and tg_msg_id and hasattr(app, "get_messages"):
+                            try:
+                                msg_obj = await app.get_messages(tg_chat_id, tg_msg_id)
+                                if msg_obj and getattr(msg_obj, "audio", None):
+                                    downloaded = await app.download_media(
+                                        msg_obj,
+                                        file_name=str(target_path),
+                                    )
+                            except Exception:
+                                downloaded = None
+                        if not downloaded and tg_row.get("tg_file_id"):
+                            downloaded = await app.download_media(
+                                tg_row["tg_file_id"],
+                                file_name=str(target_path),
+                            )
                     if (
                         downloaded
                         and os.path.isfile(downloaded)
@@ -326,6 +421,22 @@ class TgCall(PyTgCalls):
                 await invalidate_tg_cached_audio(media.id)
                 record_cache_invalidation()
 
+            # Tier 3: Assistant (userbot) storage channel fallback on SQLite miss
+            if assistant_path := await yt.search_assistant_storage_channel(
+                media.id,
+                title=media.title or "",
+                duration=int(getattr(media, "duration_sec", 0) or 0),
+            ):
+                elapsed = (time.perf_counter() - t0) * 1000
+                record_tg_cache_hit()
+                record_metric("resolve_ms", elapsed)
+                logger.info(
+                    "resolve_playable_path assistant_cache_hit (%s) in %.0fms",
+                    media.id,
+                    elapsed,
+                )
+                return assistant_path
+
             record_tg_cache_miss()
         elif cached := yt._find_cached_file(media.id, media.video):
             elapsed = (time.perf_counter() - t0) * 1000
@@ -338,8 +449,12 @@ class TgCall(PyTgCalls):
             )
             return cached
 
-        # Tier 3: Cold YouTube extraction + background TG upload
+        if cache_only:
+            return None
+
+        # Tier 4: Cold YouTube extraction + 192k Opus EQ transcode + TG upload
         record_cache_miss()
+        eff_priority = priority if priority is not None else (PRIORITY_LOW if use_prefetch_sem else PRIORITY_HIGH)
         track_title = media.title or ""
         track_artist = getattr(media, "channel_name", "") or ""
         track_dur = int(getattr(media, "duration_sec", 0) or 0)
@@ -350,6 +465,7 @@ class TgCall(PyTgCalls):
             artist=track_artist,
             duration=track_dur,
             use_prefetch_sem=use_prefetch_sem,
+            priority=eff_priority,
         )
         setattr(media, "_is_progressive", is_progressive)
         elapsed = (time.perf_counter() - t0) * 1000
@@ -490,6 +606,8 @@ class TgCall(PyTgCalls):
                     from violetmusic.plugins.misc import schedule_prefetch
 
                     schedule_prefetch(chat_id, lookahead=1)
+                elif await db.get_autoplay(chat_id):
+                    self.schedule_autoplay_prefetch(chat_id, media)
                 total_ms = (time.perf_counter() - t0) * 1000
                 record_metric("play_media_ms", total_ms)
                 logger.info(
@@ -524,6 +642,14 @@ class TgCall(PyTgCalls):
                     if _safe_url
                     else f"<b>{_safe_title}</b>"
                 )
+                _ded_to_id = getattr(media, "dedicated_to_id", None)
+                _ded_to_name = getattr(media, "dedicated_to_name", None)
+                _ded_line = ""
+                if _ded_to_id and _ded_to_name:
+                    _ded_line = (
+                        f'\n💌 <b>Dedicated to:</b> <a href="tg://user?id={_ded_to_id}">'
+                        f"{html.escape(str(_ded_to_name))}</a>"
+                    )
                 text = (
                     "<blockquote>"
                     '<tg-emoji emoji-id="5368324170671202286">🎵</tg-emoji> <b><u>Now Playing</u></b>\n\n'
@@ -531,6 +657,7 @@ class TgCall(PyTgCalls):
                     f'<tg-emoji emoji-id="5422649048436675690">⏱</tg-emoji> <b>Duration:</b> {html.escape(str(media.duration or "00:00"))} min\n'
                     f'<tg-emoji emoji-id="5420315771991497307">🎧</tg-emoji> <b>Vibe:</b> {_mood_labels.get(_mood, "Balanced")}\n'
                     f'<tg-emoji emoji-id="5373034700037846260">👤</tg-emoji> <b>Requested by:</b> {_safe_user}'
+                    f"{_ded_line}"
                     "</blockquote>"
                 )
                 keyboard = buttons.controls(

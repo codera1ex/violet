@@ -8,6 +8,7 @@ import random
 from pyrogram import enums, errors, filters, types
 
 from violetmusic import anon, app, config, db, lang, logger, queue, yt
+from violetmusic.core.perf import PRIORITY_HIGH, spawn_tracked_task
 from violetmusic.helpers import buttons, utils
 from violetmusic.plugins.discover import record_and_announce_streak
 from violetmusic.plugins.misc import schedule_prefetch
@@ -149,11 +150,14 @@ async def _dedicate(_, m: types.Message):
     prewarm_task: asyncio.Task | None = None
 
     try:
+        anon.cancel_idle_leave(m.chat.id)
         if not await _ensure_assistant_in_chat(m):
             return
 
         if not await db.get_call(m.chat.id):
-            prewarm_task = asyncio.create_task(anon.prewarm_call(m.chat.id))
+            prewarm_task = spawn_tracked_task(
+                anon.prewarm_call(m.chat.id), name=f"prewarm:{m.chat.id}"
+            )
 
         url = query if yt.valid(query) else None
         file = await yt.search(url or query, sent.id, video=False)
@@ -173,9 +177,13 @@ async def _dedicate(_, m: types.Message):
         recv_mention = f'<a href="tg://user?id={receiver.id}">{recv_name}</a>'
         safe_title = html.escape(file.title or "Unknown")
         file.user = f"{sender_mention} → {recv_mention}"
+        file.dedicated_to_id = receiver.id
+        file.dedicated_to_name = receiver.first_name or "Listener"
+        file.dedicated_by_id = m.from_user.id
+        file.dedicated_by_name = m.from_user.first_name or "Listener"
 
         if file.id:
-            asyncio.create_task(
+            spawn_tracked_task(
                 record_and_announce_streak(
                     chat_id=m.chat.id,
                     user=m.from_user,
@@ -183,9 +191,13 @@ async def _dedicate(_, m: types.Message):
                     title=file.title or "Unknown",
                     channel_name=getattr(file, "channel_name", "") or "",
                     is_group=True,
-                )
+                ),
+                name=f"streak:{m.chat.id}",
             )
-        asyncio.create_task(db.record_dedication(m.from_user.id, receiver.id))
+        spawn_tracked_task(
+            db.record_dedication(m.from_user.id, receiver.id),
+            name=f"dedicate_db:{m.chat.id}",
+        )
 
         async with utils.get_chat_lock(m.chat.id):
             position = queue.add(m.chat.id, file)
@@ -208,11 +220,13 @@ async def _dedicate(_, m: types.Message):
             else:
                 if prewarm_task is not None:
                     file.file_path, _ = await asyncio.gather(
-                        anon.resolve_playable_path(file),
+                        anon.resolve_playable_path(file, priority=PRIORITY_HIGH),
                         prewarm_task,
                     )
                 else:
-                    file.file_path = await anon.resolve_playable_path(file)
+                    file.file_path = await anon.resolve_playable_path(
+                        file, priority=PRIORITY_HIGH
+                    )
                 await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
 
         dedication_line = _format_dedication(recv_mention, sender_mention, safe_title)

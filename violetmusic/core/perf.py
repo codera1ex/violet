@@ -3,16 +3,128 @@
 
 
 import asyncio
+import heapq
 import logging
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Coroutine
 
 logger = logging.getLogger(__name__)
 
+PRIORITY_HIGH = 0       # Direct /play and /dedicate
+PRIORITY_MEDIUM = 1     # Cache recovery from Telegram storage
+PRIORITY_LOW = 2        # Autoplay background preparation
+PRIORITY_LOWEST = 3     # Background maintenance / reaper
+
 INTERACTIVE_RESOLVE_SEM = asyncio.Semaphore(2)
 PREFETCH_RESOLVE_SEM = asyncio.Semaphore(1)
 FFMPEG_TRANS_SEM = asyncio.Semaphore(2)
+
+
+class PriorityMediaScheduler:
+    """Starvation-safe bounded priority scheduler for 2-vCPU media preparation."""
+
+    def __init__(
+        self,
+        max_slots: int = 2,
+        max_pending: int = 32,
+        max_consecutive_high: int = 4,
+        aging_seconds: float = 12.0,
+    ) -> None:
+        self._max_slots = max(1, max_slots)
+        self._max_pending = max(4, max_pending)
+        self._max_consecutive_high = max(1, max_consecutive_high)
+        self._aging_seconds = max(1.0, aging_seconds)
+        self._active = 0
+        self._seq = 0
+        self._consecutive_high = 0
+        self._waiters: list[tuple[int, float, int, asyncio.Future]] = []
+
+    def _wake_next(self) -> None:
+        now = time.monotonic()
+        while self._waiters and self._active < self._max_slots:
+            # Anti-starvation: if high-priority ran too many times in a row or a waiter aged out,
+            # promote the oldest low-priority waiter once.
+            promoted_idx: int | None = None
+            if self._consecutive_high >= self._max_consecutive_high:
+                for idx, (prio, enq_ts, _, fut) in enumerate(self._waiters):
+                    if not fut.done() and prio >= PRIORITY_LOW:
+                        promoted_idx = idx
+                        break
+            if promoted_idx is None:
+                for idx, (prio, enq_ts, _, fut) in enumerate(self._waiters):
+                    if not fut.done() and prio >= PRIORITY_LOW and (now - enq_ts) >= self._aging_seconds:
+                        promoted_idx = idx
+                        break
+
+            if promoted_idx is not None:
+                prio, _, _, fut = self._waiters.pop(promoted_idx)
+                heapq.heapify(self._waiters)
+                self._consecutive_high = 0
+            else:
+                prio, _, _, fut = heapq.heappop(self._waiters)
+                if prio <= PRIORITY_MEDIUM:
+                    self._consecutive_high += 1
+                else:
+                    self._consecutive_high = 0
+
+            if fut.done():
+                continue
+            self._active += 1
+            fut.set_result(None)
+
+    async def acquire(self, priority: int = PRIORITY_HIGH) -> None:
+        if self._active < self._max_slots and not self._waiters:
+            self._active += 1
+            if priority <= PRIORITY_MEDIUM:
+                self._consecutive_high += 1
+            else:
+                self._consecutive_high = 0
+            return
+
+        if len(self._waiters) >= self._max_pending:
+            # Drop/fail-fast only lowest priority if queue is saturated
+            if priority >= PRIORITY_LOW:
+                raise asyncio.TimeoutError("Media scheduler queue saturated")
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (int(priority), time.monotonic(), self._seq, fut))
+        try:
+            await fut
+        except BaseException:
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                # Slot was granted just as cancellation arrived; release it
+                self.release()
+            raise
+
+    def release(self) -> None:
+        if self._active > 0:
+            self._active -= 1
+        self._wake_next()
+
+    @asynccontextmanager
+    async def slot(self, priority: int = PRIORITY_HIGH):
+        await self.acquire(priority=priority)
+        try:
+            yield
+        finally:
+            self.release()
+
+    @property
+    def active_count(self) -> int:
+        return self._active
+
+    @property
+    def pending_count(self) -> int:
+        return sum(1 for _, _, _, f in self._waiters if not f.done())
+
+
+MEDIA_SCHEDULER = PriorityMediaScheduler(max_slots=2)
 
 _tracked_tasks: set[asyncio.Task] = set()
 _loop_monitor_task: asyncio.Task | None = None

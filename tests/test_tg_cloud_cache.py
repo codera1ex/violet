@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def _install_missing_third_party_stubs() -> None:
-    if importlib.util.find_spec("pyrogram") is not None:
+    if "pyrogram" in sys.modules or importlib.util.find_spec("pyrogram") is not None:
         return
 
     class _DummyFloodWait(Exception):
@@ -73,6 +73,8 @@ def _install_missing_third_party_stubs() -> None:
             "__init__": lambda self, *a, **kw: None,
             "download_media": AsyncMock(),
             "send_audio": AsyncMock(),
+            "on_message": staticmethod(lambda *a, **kw: (lambda fn: fn)),
+            "on_callback_query": staticmethod(lambda *a, **kw: (lambda fn: fn)),
         },
     )
     sys.modules["pyrogram"].StopPropagation = type("StopPropagation", (Exception,), {})
@@ -89,7 +91,11 @@ def _install_missing_third_party_stubs() -> None:
     sys.modules["pyrogram.errors.exceptions.bad_request_400"].UserNotParticipant = sys.modules["pyrogram.errors"].UserNotParticipant
     sys.modules["pyrogram.filters"].command = lambda *a, **kw: MagicMock()
     sys.modules["pyrogram.filters"].group = MagicMock()
-    sys.modules["pyrogram.filters"].user = lambda *a, **kw: set()
+    sys.modules["pyrogram.filters"].user = lambda *a, **kw: MagicMock()
+    sys.modules["pyrogram.filters"].regex = lambda *a, **kw: MagicMock()
+    sys.modules["pyrogram.filters"].video_chat_started = MagicMock()
+    sys.modules["pyrogram.filters"].video_chat_ended = MagicMock()
+    sys.modules["pyrogram.filters"].new_chat_members = MagicMock()
     sys.modules["pyrogram.types"].Message = object
     sys.modules["pyrogram.types"].CallbackQuery = object
     sys.modules["pyrogram.types"].InlineKeyboardButton = MagicMock
@@ -202,10 +208,10 @@ class TestTelegramCloudCache(unittest.IsolatedAsyncioTestCase):
         vid = "missVid1234"
         calls = TgCall()
         media = Track(id=vid, title="Cold Song", duration_sec=200, video=False)
-        fake_file = str(_media_cache.CACHE_AUDIO_DIR / f"{vid}.webm")
+        fake_file = str(_media_cache.CACHE_AUDIO_DIR / f"{vid}.opus")
 
         async def _fake_cold(*args, **kwargs):
-            Path(fake_file).write_bytes(b"\x1a\x45\xdf\xa3" + b"1" * 20000)
+            Path(fake_file).write_bytes(b"OggS" + b"1" * 20000)
             return fake_file, False
 
         with patch("violetmusic.core.calls.yt.prepare_progressive_or_full", side_effect=_fake_cold) as mock_cold:

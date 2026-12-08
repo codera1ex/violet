@@ -17,6 +17,10 @@ class Media:
     time: int = 0
     user: str = None
     video: bool = False
+    dedicated_to_id: int | None = None
+    dedicated_to_name: str | None = None
+    dedicated_by_id: int | None = None
+    dedicated_by_name: str | None = None
 
 
 @dataclass
@@ -34,3 +38,7 @@ class Track:
     user: str = None
     view_count: str = None
     video: bool = False
+    dedicated_to_id: int | None = None
+    dedicated_to_name: str | None = None
+    dedicated_by_id: int | None = None
+    dedicated_by_name: str | None = None

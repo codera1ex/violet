@@ -22,7 +22,11 @@ from violetmusic import config, logger
 from violetmusic.core.perf import (
     FFMPEG_TRANS_SEM,
     INTERACTIVE_RESOLVE_SEM,
+    MEDIA_SCHEDULER,
     PREFETCH_RESOLVE_SEM,
+    PRIORITY_HIGH,
+    PRIORITY_LOW,
+    PRIORITY_MEDIUM,
     dec_ffmpeg,
     inc_ffmpeg,
     record_cache_hit,
@@ -53,6 +57,7 @@ class YouTube:
         self._progressive_states: dict[tuple[str, bool], tuple[asyncio.Event, dict]] = {}
         self._inflight_tg_uploads: set[str] = set()
         self._upload_states: dict[str, tuple[str, float]] = {}
+        self._assistant_neg_cache: dict[str, float] = {}
         self._deno_logged = False
         self._inflight_extractions: dict[str, asyncio.Task[str | None]] = {}
         self._metadata_cache: OrderedDict[tuple[str, bool], tuple[float, Track]] = OrderedDict()
@@ -201,9 +206,23 @@ class YouTube:
     def invalid(self, url: str) -> bool:
         return bool(re.match(self.iregex, url))
 
+    @staticmethod
+    def _normalize_query(query: str) -> str:
+        raw = (query or "").strip()
+        if raw.startswith(("http://", "https://")):
+            return raw
+        text = raw.lower()
+        text = re.sub(
+            r"\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|hd|4k)\b",
+            " ",
+            text,
+        )
+        return re.sub(r"\s+", " ", text).strip()
+
     async def search(self, query: str, m_id: int, video: bool = False) -> Track | None:
         t0 = time.perf_counter()
-        cache_key = (query.strip().lower(), video)
+        norm_query = self._normalize_query(query)
+        cache_key = (norm_query, video)
         now = time.monotonic()
         cached = self._metadata_cache.get(cache_key)
         if cached is not None:
@@ -216,6 +235,58 @@ class YouTube:
             self._metadata_cache.pop(cache_key, None)
 
         record_cache_miss()
+        if norm_query.startswith(("http://", "https://")) and self.valid(norm_query):
+            cookie = self.get_cookies()
+            flat_opts: dict = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "noplaylist": True,
+                "source_address": "0.0.0.0",
+                "socket_timeout": 6,
+                "nocheckcertificate": True,
+                "cookiefile": cookie,
+            }
+            if config.YTDLP_PROXY_URL:
+                flat_opts["proxy"] = config.YTDLP_PROXY_URL
+
+            def _extract_single_meta():
+                with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                    try:
+                        return ydl.extract_info(norm_query, download=False)
+                    except Exception:
+                        return None
+
+            info = await asyncio.to_thread(_extract_single_meta)
+            if info and info.get("id"):
+                vid_id = info["id"]
+                dur_sec = int(info.get("duration") or 0)
+                mins, secs = divmod(dur_sec, 60)
+                hrs, mins = divmod(mins, 60)
+                dur_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+                thumbs = info.get("thumbnails") or [{}]
+                thumb_url = (
+                    (thumbs[-1].get("url") if thumbs else None)
+                    or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                ).split("?")[0]
+                track = Track(
+                    id=vid_id,
+                    channel_name=info.get("channel") or info.get("uploader") or "",
+                    duration=dur_str,
+                    duration_sec=dur_sec,
+                    message_id=m_id,
+                    title=(info.get("title") or "Unknown")[:64],
+                    thumbnail=thumb_url,
+                    url=f"https://www.youtube.com/watch?v={vid_id}",
+                    view_count="",
+                    video=video,
+                )
+                self._metadata_cache[cache_key] = (now, replace(track, message_id=0))
+                if len(self._metadata_cache) > self._cache_max:
+                    self._metadata_cache.popitem(last=False)
+                record_metric("search_ms", (time.perf_counter() - t0) * 1000.0)
+                return track
+
         try:
             _search = VideosSearch(query, limit=1, with_live=False)
             results = await _search.next()
@@ -724,14 +795,16 @@ class YouTube:
         video_id: str,
         title: str = "",
         artist: str = "",
+        priority: int = PRIORITY_HIGH,
     ) -> str | None:
         task = self._inflight_extractions.get(video_id)
         if task is None or task.done():
             async def _run_extract() -> str | None:
-                async with FFMPEG_TRANS_SEM:
-                    return await asyncio.to_thread(
-                        self._extract_audio_sync, source_path, video_id, title, artist
-                    )
+                async with MEDIA_SCHEDULER.slot(priority=priority):
+                    async with FFMPEG_TRANS_SEM:
+                        return await asyncio.to_thread(
+                            self._extract_audio_sync, source_path, video_id, title, artist
+                        )
 
             task = asyncio.create_task(_run_extract())
             self._inflight_extractions[video_id] = task
@@ -919,12 +992,89 @@ class YouTube:
             if state in ("DOWNLOADED", "TG_CACHED", "UPLOAD_FAILED"):
                 self.set_upload_state(video_id, "DISK_EXPIRED")
 
+    async def search_assistant_storage_channel(
+        self,
+        video_id: str,
+        title: str = "",
+        duration: int = 0,
+    ) -> str | None:
+        storage_chat_id = config.get_storage_chat_id()
+        if not storage_chat_id or not video_id:
+            return None
+        now_mono = time.monotonic()
+        neg_until = self._assistant_neg_cache.get(video_id, 0.0)
+        if now_mono < neg_until:
+            return None
+
+        from pyrogram import errors as pyro_errors
+        from violetmusic import userbot
+        from violetmusic.helpers._media_cache import (
+            CACHE_AUDIO_DIR,
+            save_tg_cached_audio,
+        )
+
+        ub = userbot.clients[0] if getattr(userbot, "clients", None) else getattr(userbot, "one", None)
+        if ub is None or not hasattr(ub, "search_messages"):
+            return None
+
+        queries = [f"#vid_{video_id}"]
+        if title:
+            queries.append(title[:40])
+
+        matched_msg = None
+        try:
+            for q in queries:
+                async for msg in ub.search_messages(storage_chat_id, query=q, limit=3):
+                    audio_obj = getattr(msg, "audio", None)
+                    if not audio_obj:
+                        continue
+                    caption = (getattr(msg, "caption", None) or "")
+                    if f"#vid_{video_id}" in caption or video_id in caption or (title and title[:20].lower() in (getattr(audio_obj, "title", "") or "").lower()):
+                        matched_msg = msg
+                        break
+                if matched_msg is not None:
+                    break
+        except pyro_errors.FloodWait as fw:
+            wait_sec = min(float(getattr(fw, "value", 30) or 30), 300.0)
+            self._assistant_neg_cache[video_id] = time.monotonic() + wait_sec
+            logger.debug("Assistant storage search FloodWait (%ss) for %s", wait_sec, video_id)
+            return None
+        except Exception as ex:
+            logger.debug("Assistant storage search error for %s: %s", video_id, sanitize_error(ex))
+            return None
+
+        if not matched_msg:
+            self._assistant_neg_cache[video_id] = time.monotonic() + 1800.0
+            return None
+
+        CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+        target_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
+        try:
+            downloaded = await ub.download_media(matched_msg, file_name=str(target_path))
+            if downloaded and os.path.isfile(downloaded) and os.path.getsize(downloaded) > 10240:
+                audio_obj = matched_msg.audio
+                await save_tg_cached_audio(
+                    video_id=video_id,
+                    tg_file_id=getattr(audio_obj, "file_id", "") or "",
+                    tg_chat_id=matched_msg.chat.id,
+                    tg_message_id=matched_msg.id,
+                    title=(getattr(audio_obj, "title", None) or title or "Unknown")[:64],
+                    duration=int(getattr(audio_obj, "duration", 0) or duration or 0),
+                    media_type=getattr(audio_obj, "mime_type", None) or "audio/opus",
+                )
+                logger.info("assistant_storage_hit ok id=%s msg_id=%s", video_id, matched_msg.id)
+                return str(downloaded)
+        except Exception as ex:
+            logger.debug("Assistant storage download failed for %s: %s", video_id, sanitize_error(ex))
+        return None
+
     def schedule_tg_upload(
         self,
         video_id: str,
         file_path: str,
         title: str = "",
         duration: int = 0,
+        uploader: str = "",
     ) -> None:
         storage_chat_id = config.get_storage_chat_id()
         if (
@@ -955,6 +1105,8 @@ class YouTube:
                     return
 
                 safe_title = (title or "Unknown")[:64]
+                safe_uploader = (uploader or "Violet Music")[:48]
+                caption = f"#vid_{video_id} | {safe_title} | {safe_uploader}"
                 for attempt in range(1, max_attempts + 1):
                     if not os.path.isfile(file_path):
                         self.set_upload_state(video_id, "UPLOAD_FAILED")
@@ -967,8 +1119,8 @@ class YouTube:
                             audio=file_path,
                             title=safe_title,
                             duration=int(duration or 0),
-                            performer="Violet Music",
-                            caption=f"🎵 {safe_title}\n🆔 <code>{video_id}</code>",
+                            performer=safe_uploader,
+                            caption=caption,
                         )
                         audio_obj = getattr(msg, "audio", None)
                         if msg and audio_obj and getattr(audio_obj, "file_id", None):
@@ -979,6 +1131,7 @@ class YouTube:
                                 tg_message_id=msg.id,
                                 title=safe_title,
                                 duration=int(duration or 0),
+                                media_type=getattr(audio_obj, "mime_type", None) or "audio/opus",
                             )
                             self.set_upload_state(video_id, "TG_CACHED")
                             record_upload_success()
@@ -1028,6 +1181,7 @@ class YouTube:
         artist: str = "",
         duration: int = 0,
         use_prefetch_sem: bool = False,
+        priority: int | None = None,
     ) -> tuple[str | None, bool]:
         if not video:
             from violetmusic.helpers._media_cache import (
@@ -1042,67 +1196,16 @@ class YouTube:
         elif cached := self._find_cached_file(video_id, video):
             return cached, False
 
-        if video or use_prefetch_sem:
-            full_path = await self.download(
-                video_id,
-                video=video,
-                title=title,
-                artist=artist,
-                duration=duration,
-                use_prefetch_sem=use_prefetch_sem,
-            )
-            return full_path, False
-
-        key = (video_id, False)
-        task = self._inflight_downloads.get(key)
-        state = self._progressive_states.get(key)
-        if task is None or task.done():
-            ready_event = asyncio.Event()
-            ready_info: dict = {}
-            state = (ready_event, ready_info)
-            self._progressive_states[key] = state
-            task = asyncio.create_task(
-                self._download_impl(
-                    video_id,
-                    False,
-                    title=title,
-                    artist=artist,
-                    duration=duration,
-                    use_prefetch_sem=False,
-                    ready_event=ready_event,
-                    ready_info=ready_info,
-                )
-            )
-            self._inflight_downloads[key] = task
-
-            def _cleanup(done_task: asyncio.Task, k=key) -> None:
-                if self._inflight_downloads.get(k) is done_task:
-                    self._inflight_downloads.pop(k, None)
-                    self._progressive_states.pop(k, None)
-                if not done_task.cancelled():
-                    exc = done_task.exception()
-                    if exc is not None:
-                        logger.debug("Background download task error for %s: %s", k[0], sanitize_error(exc))
-
-            task.add_done_callback(_cleanup)
-        elif state is None:
-            full_path = await asyncio.shield(task)
-            return full_path, False
-
-        ready_event, ready_info = state
-        wait_ready = asyncio.create_task(ready_event.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {wait_ready, task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if ready_event.is_set() and ready_info.get("path") and not task.done():
-                return ready_info["path"], True
-        finally:
-            if not wait_ready.done():
-                wait_ready.cancel()
-
-        full_path = await asyncio.shield(task)
+        eff_priority = priority if priority is not None else (PRIORITY_LOW if use_prefetch_sem else PRIORITY_HIGH)
+        full_path = await self.download(
+            video_id,
+            video=video,
+            title=title,
+            artist=artist,
+            duration=duration,
+            use_prefetch_sem=use_prefetch_sem,
+            priority=eff_priority,
+        )
         return full_path, False
 
     async def download(
@@ -1113,6 +1216,7 @@ class YouTube:
         artist: str = "",
         duration: int = 0,
         use_prefetch_sem: bool = False,
+        priority: int | None = None,
     ) -> str | None:
         if not video:
             from violetmusic.helpers._media_cache import (
@@ -1127,6 +1231,7 @@ class YouTube:
         elif cached := self._find_cached_file(video_id, video):
             return cached
 
+        eff_priority = priority if priority is not None else (PRIORITY_LOW if use_prefetch_sem else PRIORITY_HIGH)
         key = (video_id, video)
         task = self._inflight_downloads.get(key)
         if task is None or task.done():
@@ -1138,6 +1243,7 @@ class YouTube:
                     artist=artist,
                     duration=duration,
                     use_prefetch_sem=use_prefetch_sem,
+                    priority=eff_priority,
                 )
             )
             self._inflight_downloads[key] = task
@@ -1159,6 +1265,7 @@ class YouTube:
         artist: str = "",
         duration: int = 0,
         use_prefetch_sem: bool = False,
+        priority: int = PRIORITY_HIGH,
         ready_event: asyncio.Event | None = None,
         ready_info: dict | None = None,
     ) -> str | None:
@@ -1202,13 +1309,8 @@ class YouTube:
         if not source_path:
             url = self.base + video_id
             ext = "mp4" if video else "webm"
-            if not video:
-                CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-                outtmpl = str(CACHE_AUDIO_DIR / "%(id)s.%(ext)s")
-                filename = str(CACHE_AUDIO_DIR / f"{video_id}.{ext}")
-            else:
-                outtmpl = "downloads/%(id)s.%(ext)s"
-                filename = f"downloads/{video_id}.{ext}"
+            outtmpl = "downloads/%(id)s.%(ext)s"
+            filename = f"downloads/{video_id}.{ext}"
 
             loop = asyncio.get_running_loop()
 
@@ -1350,61 +1452,31 @@ class YouTube:
         if not source_path or video:
             return source_path
 
-        progressive_started = bool(ready_event is not None and ready_event.is_set())
         final_path: str | None = None
-        if progressive_started and os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
-            # Progressive playback is actively reading source_path; transcode to 192k EQ .opus in background for TG/cache
+        extracted = await self._extract_audio(
+            source_path, video_id, title=title, artist=artist, priority=priority
+        )
+        if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
+            final_path = extracted
+        elif os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
             final_path = source_path
-
-            async def _bg_eq_and_upload() -> None:
-                try:
-                    eq_path = await self._extract_audio(
-                        source_path, video_id, title=title, artist=artist
-                    )
-                    target = eq_path if (eq_path and os.path.isfile(eq_path) and os.path.getsize(eq_path) > 0) else source_path
-                    await put_cached_audio(
-                        f"{video_id}:audio",
-                        video_id,
-                        target,
-                        ttl_days=config.CACHE_TTL_DAYS,
-                    )
-                    self.schedule_tg_upload(
-                        video_id=video_id,
-                        file_path=target,
-                        title=title,
-                        duration=duration,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as ex:
-                    logger.debug("bg_eq_and_upload failed for %s: %s", video_id, sanitize_error(ex))
-
-            spawn_tracked_task(_bg_eq_and_upload(), name=f"eq_upload:{video_id}")
-        else:
-            extracted = await self._extract_audio(
-                source_path, video_id, title=title, artist=artist
-            )
-            if extracted and os.path.isfile(extracted) and os.path.getsize(extracted) > 0:
-                final_path = extracted
-            elif os.path.isfile(source_path) and os.path.getsize(source_path) > 0:
-                final_path = source_path
 
         if final_path:
             if not self.is_upload_active(video_id):
                 self.set_upload_state(video_id, "DOWNLOADED")
-            if not progressive_started:
-                await put_cached_audio(
-                    f"{video_id}:audio",
-                    video_id,
-                    final_path,
-                    ttl_days=config.CACHE_TTL_DAYS,
-                )
-                self.schedule_tg_upload(
-                    video_id=video_id,
-                    file_path=final_path,
-                    title=title,
-                    duration=duration,
-                )
+            await put_cached_audio(
+                f"{video_id}:audio",
+                video_id,
+                final_path,
+                ttl_days=config.CACHE_TTL_DAYS,
+            )
+            self.schedule_tg_upload(
+                video_id=video_id,
+                file_path=final_path,
+                title=title,
+                duration=duration,
+                uploader=artist,
+            )
 
         t_end = time.perf_counter()
         t_first = metrics["t_first_dl"] or metrics["t_finished"] or t_end

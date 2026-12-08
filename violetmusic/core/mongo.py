@@ -115,7 +115,8 @@ class Database:
                     tg_message_id INTEGER,
                     tg_cached_at REAL,
                     title TEXT NOT NULL DEFAULT '',
-                    duration INTEGER NOT NULL DEFAULT 0
+                    duration INTEGER NOT NULL DEFAULT 0,
+                    media_type TEXT NOT NULL DEFAULT 'audio/opus'
                 );
                 CREATE INDEX IF NOT EXISTS idx_media_cache_expires_at
                     ON media_cache (expires_at);
@@ -204,6 +205,8 @@ class Database:
                 conn.execute("ALTER TABLE media_cache ADD COLUMN title TEXT NOT NULL DEFAULT ''")
             if "duration" not in mc_cols:
                 conn.execute("ALTER TABLE media_cache ADD COLUMN duration INTEGER NOT NULL DEFAULT 0")
+            if "media_type" not in mc_cols:
+                conn.execute("ALTER TABLE media_cache ADD COLUMN media_type TEXT NOT NULL DEFAULT 'audio/opus'")
             conn.commit()
             self._conn = conn
 
@@ -818,7 +821,7 @@ class Database:
                 SELECT cache_key, video_id, file_path, file_size,
                        created_at, expires_at, last_accessed_at, hit_count,
                        tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
-                       title, duration
+                       title, duration, media_type
                 FROM media_cache
                 WHERE (video_id = ? OR cache_key = ?)
                   AND tg_file_id IS NOT NULL
@@ -843,6 +846,7 @@ class Database:
         tg_message_id: int,
         title: str = "",
         duration: int = 0,
+        media_type: str = "audio/opus",
     ) -> None:
         def _q(
             conn: sqlite3.Connection,
@@ -852,6 +856,7 @@ class Database:
             mid: int,
             t: str,
             dur: int,
+            mtype: str,
         ):
             now = time()
             cache_key = f"{vid}:audio"
@@ -863,14 +868,15 @@ class Database:
                         cache_key, video_id, file_path, file_size,
                         created_at, expires_at, last_accessed_at, hit_count,
                         tg_file_id, tg_chat_id, tg_message_id, tg_cached_at,
-                        title, duration
-                    ) VALUES (?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                        title, duration, media_type
+                    ) VALUES (?, ?, '', 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(cache_key) DO UPDATE SET
                         video_id = excluded.video_id,
                         tg_file_id = excluded.tg_file_id,
                         tg_chat_id = excluded.tg_chat_id,
                         tg_message_id = excluded.tg_message_id,
                         tg_cached_at = excluded.tg_cached_at,
+                        media_type = excluded.media_type,
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_cache.title END,
                         duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE media_cache.duration END,
                         expires_at = MAX(media_cache.expires_at, excluded.expires_at),
@@ -888,6 +894,7 @@ class Database:
                         now,
                         t,
                         int(dur or 0),
+                        mtype or "audio/opus",
                     ),
                 )
                 conn.commit()
@@ -896,7 +903,16 @@ class Database:
                 raise
 
         try:
-            await self._run(_q, video_id, tg_file_id, tg_chat_id, tg_message_id, title, duration)
+            await self._run(
+                _q,
+                video_id,
+                tg_file_id,
+                tg_chat_id,
+                tg_message_id,
+                title,
+                duration,
+                media_type,
+            )
         except Exception as ex:
             logger.warning("save_tg_cached_audio failed for %s: %s", video_id, ex)
 

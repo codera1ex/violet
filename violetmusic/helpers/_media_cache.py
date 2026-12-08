@@ -60,13 +60,12 @@ def _file_valid_sync(file_path: str) -> tuple[bool, int]:
 def find_cached_audio_on_disk(video_id: str, min_bytes: int = 10240) -> str | None:
     if not video_id:
         return None
-    for ext in ("opus", "webm", "m4a"):
-        candidate = CACHE_AUDIO_DIR / f"{video_id}.{ext}"
-        try:
-            if candidate.is_file() and candidate.stat().st_size > min_bytes:
-                return str(candidate)
-        except OSError:
-            continue
+    candidate = CACHE_AUDIO_DIR / f"{video_id}.opus"
+    try:
+        if candidate.is_file() and candidate.stat().st_size > min_bytes:
+            return str(candidate)
+    except OSError:
+        pass
     return None
 
 
@@ -148,6 +147,7 @@ async def save_tg_cached_audio(
     tg_message_id: int,
     title: str = "",
     duration: int = 0,
+    media_type: str = "audio/opus",
 ) -> None:
     await db.save_tg_cached_audio(
         video_id,
@@ -156,6 +156,7 @@ async def save_tg_cached_audio(
         tg_message_id,
         title=title,
         duration=duration,
+        media_type=media_type,
     )
 
 
