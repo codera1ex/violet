@@ -923,6 +923,74 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         fake_client.play.assert_awaited_once()
         self.assertIn(chat_id, calls._assistant_vc_connected)
 
+    async def test_tg_cloud_upload_defers_during_active_playback_transition(self):
+        import asyncio
+        from violetmusic.core import perf
+
+        vid = "isoUpload01"
+        f_path = self.tmp_path / f"{vid}.m4a"
+        f_path.write_bytes(b"ftypM4A" + b"1" * 20000)
+
+        events: list[str] = []
+
+        async def _fake_send_audio(**kwargs):
+            events.append("upload_started")
+            return SimpleNamespace(
+                id=889,
+                chat=SimpleNamespace(id=-1001234567890),
+                audio=SimpleNamespace(file_id="ISO_FILE_ID"),
+            )
+
+        yt_inst = YouTube()
+        with patch.object(config, "STORAGE_CHANNEL_ID", -1001234567890), \
+             patch("violetmusic.app.send_audio", side_effect=_fake_send_audio):
+            async with perf.playback_transition():
+                events.append("playback_started")
+                yt_inst.schedule_tg_upload(vid, str(f_path), title="Iso Track", duration=120)
+                await asyncio.sleep(0.05)
+                self.assertNotIn("upload_started", events)
+                events.append("playback_finished")
+
+            for _ in range(30):
+                if "upload_started" in events and vid not in yt_inst._inflight_tg_uploads:
+                    break
+                await asyncio.sleep(0.02)
+
+        self.assertEqual(events, ["playback_started", "playback_finished", "upload_started"])
+
+    async def test_multi_group_play_media_paces_concurrent_tgcalls_play(self):
+        import asyncio
+        import time
+
+        m4a_file = self.tmp_path / "pace_track.m4a"
+        m4a_file.write_bytes(b"ftypM4A" + b"2" * 20480)
+        calls = TgCall()
+        shared_client = SimpleNamespace()
+        play_timestamps: list[float] = []
+
+        async def _fake_play(**kwargs):
+            play_timestamps.append(time.monotonic())
+
+        shared_client.play = _fake_play
+        chat_ids = [-100777666001, -100777666002, -100777666003]
+        for cid in chat_ids:
+            await db.add_call(cid)
+            queue.clear(cid)
+            queue.add(cid, Track(id="paceVid0001", title="Pace Track", file_path=str(m4a_file), duration="2:00"))
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=shared_client):
+            await asyncio.gather(
+                *[
+                    calls.play_media(cid, SimpleNamespace(id=idx + 1), queue.get_current(cid))
+                    for idx, cid in enumerate(chat_ids)
+                ]
+            )
+
+        self.assertEqual(len(play_timestamps), 3)
+        deltas = [play_timestamps[i + 1] - play_timestamps[i] for i in range(len(play_timestamps) - 1)]
+        for delta in deltas:
+            self.assertGreaterEqual(delta, 0.045)
+
 
 if __name__ == "__main__":
     unittest.main()

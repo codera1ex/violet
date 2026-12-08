@@ -21,6 +21,59 @@ INTERACTIVE_RESOLVE_SEM = asyncio.Semaphore(2)
 PREFETCH_RESOLVE_SEM = asyncio.Semaphore(1)
 FFMPEG_TRANS_SEM = asyncio.Semaphore(2)
 
+_active_play_transitions: int = 0
+_playback_idle_state: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+_tg_upload_sem_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _get_playback_idle_event() -> asyncio.Event:
+    global _playback_idle_state
+    loop = asyncio.get_running_loop()
+    if _playback_idle_state is None or _playback_idle_state[0] is not loop:
+        ev = asyncio.Event()
+        if _active_play_transitions == 0:
+            ev.set()
+        _playback_idle_state = (loop, ev)
+    return _playback_idle_state[1]
+
+
+def get_tg_upload_sem() -> asyncio.Semaphore:
+    global _tg_upload_sem_state
+    loop = asyncio.get_running_loop()
+    if _tg_upload_sem_state is None or _tg_upload_sem_state[0] is not loop:
+        _tg_upload_sem_state = (loop, asyncio.Semaphore(1))
+    return _tg_upload_sem_state[1]
+
+
+def is_playback_transition_active() -> bool:
+    return _active_play_transitions > 0
+
+
+@asynccontextmanager
+async def playback_transition():
+    global _active_play_transitions
+    ev = _get_playback_idle_event()
+    _active_play_transitions += 1
+    ev.clear()
+    try:
+        yield
+    finally:
+        if _active_play_transitions > 0:
+            _active_play_transitions -= 1
+        if _active_play_transitions == 0:
+            ev.set()
+
+
+async def wait_for_playback_idle(timeout: float = 4.0) -> bool:
+    if _active_play_transitions == 0:
+        return True
+    ev = _get_playback_idle_event()
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=timeout)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
 
 class PriorityMediaScheduler:
     """Starvation-safe bounded priority scheduler for 2-vCPU media preparation."""

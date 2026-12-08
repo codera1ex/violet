@@ -29,6 +29,7 @@ from violetmusic.core.perf import (
     PRIORITY_LOW,
     PRIORITY_MEDIUM,
     dec_ffmpeg,
+    get_tg_upload_sem,
     inc_ffmpeg,
     record_cache_hit,
     record_cache_miss,
@@ -37,6 +38,7 @@ from violetmusic.core.perf import (
     record_upload_success,
     set_pending_uploads,
     spawn_tracked_task,
+    wait_for_playback_idle,
 )
 from violetmusic.helpers import ExternalMediaApi, Track, utils
 
@@ -1292,17 +1294,22 @@ class YouTube:
                         self.set_upload_state(video_id, "UPLOAD_FAILED")
                         record_upload_failure()
                         return
+                    await wait_for_playback_idle(timeout=4.0)
+                    await asyncio.sleep(0)
                     self.set_upload_state(video_id, "UPLOADING")
                     try:
-                        msg = await app.send_audio(
-                            chat_id=storage_chat_id,
-                            audio=file_path,
-                            file_name=os.path.basename(file_path),
-                            title=safe_title,
-                            duration=int(duration or 0),
-                            performer=safe_uploader,
-                            caption=caption,
-                        )
+                        async with get_tg_upload_sem():
+                            await wait_for_playback_idle(timeout=4.0)
+                            up_t0 = time.perf_counter()
+                            msg = await app.send_audio(
+                                chat_id=storage_chat_id,
+                                audio=file_path,
+                                file_name=os.path.basename(file_path),
+                                title=safe_title,
+                                duration=int(duration or 0),
+                                performer=safe_uploader,
+                                caption=caption,
+                            )
                         audio_obj = getattr(msg, "audio", None)
                         if msg and audio_obj and getattr(audio_obj, "file_id", None):
                             default_mime = (
@@ -1319,7 +1326,13 @@ class YouTube:
                             )
                             self.set_upload_state(video_id, "TG_CACHED")
                             record_upload_success()
-                            logger.info("tg_cloud_upload ok id=%s msg_id=%s", video_id, msg.id)
+                            elapsed_ms = (time.perf_counter() - up_t0) * 1000.0
+                            logger.info(
+                                "tg_cloud_upload ok id=%s msg_id=%s elapsed=%.0fms",
+                                video_id,
+                                msg.id,
+                                elapsed_ms,
+                            )
                             return
                         raise RuntimeError("Telegram send_audio returned no audio file_id")
                     except asyncio.CancelledError:

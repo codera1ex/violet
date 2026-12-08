@@ -22,6 +22,7 @@ from violetmusic.core.perf import (
     PRIORITY_HIGH,
     PRIORITY_LOW,
     PRIORITY_MEDIUM,
+    playback_transition,
     record_cache_hit,
     record_cache_invalidation,
     record_cache_miss,
@@ -29,6 +30,7 @@ from violetmusic.core.perf import (
     record_tg_cache_hit,
     record_tg_cache_miss,
     spawn_tracked_task,
+    wait_for_playback_idle,
 )
 from violetmusic.core.youtube import sanitize_error
 from violetmusic.helpers import Media, Track, buttons, utils
@@ -53,6 +55,25 @@ class TgCall(PyTgCalls):
         self._group_leave_tasks: dict[int, asyncio.Task] = {}
         self._active_playback_files: dict[str, int] = {}
         self._chat_active_file: dict[int, str] = {}
+        self._tgcalls_pace_lock: asyncio.Lock | None = None
+        self._tgcalls_pace_loop: asyncio.AbstractEventLoop | None = None
+        self._last_tgcalls_play_ts: dict[int, float] = {}
+
+    async def _pace_tgcalls_play(self, client, min_interval: float = 0.06) -> None:
+        loop = asyncio.get_running_loop()
+        if self._tgcalls_pace_lock is None or self._tgcalls_pace_loop is not loop:
+            self._tgcalls_pace_lock = asyncio.Lock()
+            self._tgcalls_pace_loop = loop
+        async with self._tgcalls_pace_lock:
+            key = id(client)
+            now = time.monotonic()
+            last = self._last_tgcalls_play_ts.get(key, 0.0)
+            wait = min_interval - (now - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_tgcalls_play_ts[key] = time.monotonic()
+            if len(self._last_tgcalls_play_ts) > 64:
+                self._last_tgcalls_play_ts.pop(next(iter(self._last_tgcalls_play_ts)), None)
 
     def _acquire_playback_file(self, chat_id: int, file_path: str | None) -> None:
         self._release_playback_file(chat_id)
@@ -373,6 +394,9 @@ class TgCall(PyTgCalls):
                         return
 
                 # Stage B: Uncached -> deferred Priority 2 (LOW) background transcode
+                await wait_for_playback_idle(timeout=4.0)
+                if self.get_generation(chat_id) != expected_gen:
+                    return
                 top_cand = candidates[0]
                 prepared = await self.resolve_playable_path(
                     top_cand,
@@ -733,48 +757,51 @@ class TgCall(PyTgCalls):
                 if self.get_generation(chat_id) != expected_gen:
                     logger.debug("Skipping stale play_media in chat=%s (gen mismatch)", chat_id)
                     return
-                t_tgcalls = time.perf_counter()
-                self._acquire_playback_file(chat_id, media.file_path)
-                try:
-                    await client.play(
-                        chat_id=chat_id,
-                        stream=stream,
-                        config=types.GroupCallConfig(auto_start=False),
-                    )
-                    tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
-                except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
-                    self._release_playback_file(chat_id)
-                    raise
-                except Exception as stream_err:
-                    if not is_remote or not media.id:
-                        self._release_playback_file(chat_id)
-                        raise
-                    logger.debug(
-                        "Remote stream failed in %s (%s), falling back to local: %s",
-                        chat_id,
-                        media.id,
-                        sanitize_error(stream_err),
-                    )
-                    yt._stream_url_cache.pop(f"{media.id}:{'v' if media.video else 'a'}", None)
-                    local_path = await yt.download(
-                        media.id,
-                        video=media.video,
-                        title=media.title or "",
-                        artist=getattr(media, "channel_name", "") or "",
-                    )
-                    if not local_path or self.get_generation(chat_id) != expected_gen:
-                        self._release_playback_file(chat_id)
-                        raise
-                    media.file_path = local_path
-                    source_label = "disk"
-                    self._acquire_playback_file(chat_id, local_path)
+                async with playback_transition():
+                    await self._pace_tgcalls_play(client)
                     t_tgcalls = time.perf_counter()
-                    await client.play(
-                        chat_id=chat_id,
-                        stream=_build_stream(local_path, False),
-                        config=types.GroupCallConfig(auto_start=False),
-                    )
-                    tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
+                    self._acquire_playback_file(chat_id, media.file_path)
+                    try:
+                        await client.play(
+                            chat_id=chat_id,
+                            stream=stream,
+                            config=types.GroupCallConfig(auto_start=False),
+                        )
+                        tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
+                    except (exceptions.NoActiveGroupCall, RTMPStreamingUnsupported):
+                        self._release_playback_file(chat_id)
+                        raise
+                    except Exception as stream_err:
+                        if not is_remote or not media.id:
+                            self._release_playback_file(chat_id)
+                            raise
+                        logger.debug(
+                            "Remote stream failed in %s (%s), falling back to local: %s",
+                            chat_id,
+                            media.id,
+                            sanitize_error(stream_err),
+                        )
+                        yt._stream_url_cache.pop(f"{media.id}:{'v' if media.video else 'a'}", None)
+                        local_path = await yt.download(
+                            media.id,
+                            video=media.video,
+                            title=media.title or "",
+                            artist=getattr(media, "channel_name", "") or "",
+                        )
+                        if not local_path or self.get_generation(chat_id) != expected_gen:
+                            self._release_playback_file(chat_id)
+                            raise
+                        media.file_path = local_path
+                        source_label = "disk"
+                        await self._pace_tgcalls_play(client)
+                        self._acquire_playback_file(chat_id, local_path)
+                        t_tgcalls = time.perf_counter()
+                        await client.play(
+                            chat_id=chat_id,
+                            stream=_build_stream(local_path, False),
+                            config=types.GroupCallConfig(auto_start=False),
+                        )
+                        tgcalls_play_ms = (time.perf_counter() - t_tgcalls) * 1000
             self._assistant_vc_connected.add(chat_id)
             record_metric("vc_join_ms", tgcalls_play_ms)
             if cmd_start_ts is not None:
