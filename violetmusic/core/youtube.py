@@ -746,15 +746,15 @@ class YouTube:
         out_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
         tmp_path = CACHE_AUDIO_DIR / f"{video_id}.tmp.opus"
 
-        probe = self._probe_audio_sync(source_path)
-        can_stream_copy = (
-            not config.AUDIO_PEAK_PROTECT
-            and not config.AUDIO_VIBE_ENHANCE
-            and probe is not None
-            and probe[0] == "opus"
-            and probe[1] == config.AUDIO_SAMPLE_RATE
-            and probe[2] == config.AUDIO_CHANNELS
-        )
+        can_stream_copy = False
+        if not config.AUDIO_PEAK_PROTECT and not config.AUDIO_VIBE_ENHANCE:
+            probe = self._probe_audio_sync(source_path)
+            can_stream_copy = (
+                probe is not None
+                and probe[0] == "opus"
+                and probe[1] == config.AUDIO_SAMPLE_RATE
+                and probe[2] == config.AUDIO_CHANNELS
+            )
 
         mood, mood_filters = self.get_eq_profile(title, artist)
 
@@ -1470,11 +1470,14 @@ class YouTube:
                 "concurrent_fragment_downloads": 4,
                 "geo_bypass": True,
                 "no_warnings": True,
+                "no_color": True,
+                "cachedir": False,
                 "overwrites": False,
                 "nocheckcertificate": True,
-                "cookiefile": cookie,
                 "progress_hooks": [_progress_hook],
             }
+            if cookie:
+                base_opts["cookiefile"] = cookie
             if config.YTDLP_PROXY_URL:
                 base_opts["proxy"] = config.YTDLP_PROXY_URL
 

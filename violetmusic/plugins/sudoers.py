@@ -23,6 +23,10 @@ async def _sudo(_, m: types.Message):
         await db.add_sudo(user.id)
         await m.reply_text(m.lang["sudo_added"].format(user.mention))
     else:
+        if user.id == app.owner:
+            return await m.reply_text(
+                m.lang.get("sudo_owner", "Cannot remove the bot owner from sudoers.")
+            )
         if user.id not in app.sudoers:
             return await m.reply_text(m.lang["sudo_not"].format(user.mention))
 

@@ -748,6 +748,10 @@ class TgCall(PyTgCalls):
         if not media:
             return
         _lang = await lang.get_lang(chat_id)
+        is_remote = bool(media.file_path and media.file_path.startswith(("http://", "https://")))
+        if not media.file_path or (not is_remote and not os.path.isfile(media.file_path)):
+            media.file_path = None
+            media.file_path = await self.resolve_playable_path(media)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_again"])
         media.message_id = msg.id
         await self.play_media(chat_id, msg, media)
@@ -890,6 +894,7 @@ class TgCall(PyTgCalls):
         chat_id: int,
         allow_autoplay: bool = True,
         _fallback_depth: int = 0,
+        bypass_loop: bool = False,
     ) -> None:
         t_tr = time.perf_counter()
         expected_gen = self.bump_generation(chat_id)
@@ -900,8 +905,11 @@ class TgCall(PyTgCalls):
             pass
 
         if loop := await db.get_loop(chat_id):
-            await db.set_loop(chat_id, loop - 1)
-            return await self.replay(chat_id)
+            if bypass_loop:
+                await db.set_loop(chat_id, 0)
+            else:
+                await db.set_loop(chat_id, loop - 1)
+                return await self.replay(chat_id)
 
         finished = queue.get_current(chat_id)
         media = queue.get_next(chat_id)

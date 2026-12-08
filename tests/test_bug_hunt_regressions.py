@@ -420,6 +420,178 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(chat_id, calls._vc_join_locks)
         self.assertNotIn(chat_id, calls._chat_generation)
 
+    async def test_extract_audio_sync_skips_ffprobe_when_eq_or_limiter_enabled(self):
+        yt_inst = YouTube()
+        src = self.tmp_path / "raw_in.webm"
+        src.write_bytes(b"12345")
+        captured_cmds = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(b"OggS" + b"0" * 20480)
+            return SimpleNamespace(returncode=0, stderr="")
+
+        with patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
+             patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+             patch.object(yt_inst, "_probe_audio_sync", side_effect=AssertionError("ffprobe should be skipped")) as mock_probe, \
+             patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+            out = yt_inst._extract_audio_sync(str(src), "eqProbeVid1", title="Sad Song", artist="Arijit")
+
+        mock_probe.assert_not_called()
+        self.assertIsNotNone(out)
+        self.assertEqual(len(captured_cmds), 1)
+        cmd_str = " ".join(captured_cmds[0])
+        self.assertIn("libopus", cmd_str)
+        self.assertIn("192k", cmd_str)
+        self.assertIn("48000", cmd_str)
+        self.assertIn("alimiter=", cmd_str)
+        self.assertIn("equalizer=", cmd_str)
+
+    async def test_replay_reresolves_missing_local_file(self):
+        chat_id = -100777222111
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        missing_path = str(self.tmp_path / "deleted.opus")
+        repaired_path = self.tmp_path / "repaired.opus"
+        repaired_path.write_bytes(b"OggS" + b"r" * 20000)
+
+        track = Track(id="repVid00001", title="Replay Track", file_path=missing_path, video=False)
+        queue.add(chat_id, track)
+
+        calls = TgCall()
+        fake_msg = SimpleNamespace(id=303)
+        with patch("violetmusic.core.calls.app.send_message", new_callable=AsyncMock, return_value=fake_msg, create=True), \
+             patch.object(calls, "resolve_playable_path", new_callable=AsyncMock, return_value=str(repaired_path)) as mock_res, \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            await calls.replay(chat_id)
+
+        mock_res.assert_awaited_once()
+        mock_play.assert_awaited_once()
+        self.assertEqual(track.file_path, str(repaired_path))
+
+    async def test_manual_skip_bypasses_and_clears_loop(self):
+        chat_id = -100777222222
+        await db.add_call(chat_id)
+        await db.set_loop(chat_id, 3)
+        queue.clear(chat_id)
+        queue.add(chat_id, Track(id="loopCurr001", title="Looping Track"))
+        queue.add(chat_id, Track(id="loopNext002", title="Next Track", file_path="next.opus"))
+
+        calls = TgCall()
+        fake_msg = SimpleNamespace(id=404)
+        with patch("violetmusic.core.calls.app.send_message", new_callable=AsyncMock, return_value=fake_msg, create=True), \
+             patch.object(calls, "replay", new_callable=AsyncMock) as mock_replay, \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            await calls.play_next(chat_id, bypass_loop=True)
+
+        mock_replay.assert_not_awaited()
+        mock_play.assert_awaited_once()
+        self.assertEqual(mock_play.call_args.args[2].id, "loopNext002")
+        self.assertEqual(await db.get_loop(chat_id), 0)
+
+    async def test_anonymous_admin_from_user_none_does_not_crash(self):
+        from pyrogram import enums
+        from violetmusic.helpers._admins import admin_check, can_manage_vc
+        from violetmusic.plugins import auth as auth_plugin
+
+        anon_msg = SimpleNamespace(
+            from_user=None,
+            chat=SimpleNamespace(id=-100888111, type=enums.ChatType.SUPERGROUP),
+            reply_text=AsyncMock(),
+        )
+        wrapped_admin = admin_check(AsyncMock())
+        wrapped_vc = can_manage_vc(AsyncMock())
+        self.assertFalse(await wrapped_admin(None, anon_msg))
+        self.assertFalse(await wrapped_vc(None, anon_msg))
+        await auth_plugin._admincache(None, anon_msg)
+
+    async def test_delsudo_cannot_remove_owner(self):
+        from violetmusic import app
+        from violetmusic.plugins import sudoers as sudoers_plugin
+
+        owner_id = 777000111
+        orig_owner = app.owner
+        fake_sudoers = {owner_id}
+        try:
+            app.owner = owner_id
+            m = SimpleNamespace(
+                command=["delsudo", str(owner_id)],
+                reply_to_message=None,
+                chat=SimpleNamespace(id=-100888222),
+                from_user=SimpleNamespace(id=owner_id),
+                reply_text=AsyncMock(),
+                lang={
+                    "user_not_found": "not found",
+                    "sudo_rm": "removed {0}",
+                    "sudo_not": "not sudo",
+                },
+            )
+            fake_user = SimpleNamespace(id=owner_id, mention="@owner")
+            with patch.object(app, "sudoers", fake_sudoers), \
+                 patch.object(sudoers_plugin.utils, "extract_user", new_callable=AsyncMock, return_value=fake_user), \
+                 patch.object(db, "del_sudo", new_callable=AsyncMock) as mock_del_sudo:
+                await sudoers_plugin._sudo(None, m)
+            self.assertIn(owner_id, fake_sudoers)
+            mock_del_sudo.assert_not_awaited()
+        finally:
+            app.owner = orig_owner
+
+    async def test_maintenance_mode_blocks_non_sudoer_callback_query(self):
+        from pyrogram import StopPropagation
+        from violetmusic import app
+        from violetmusic.plugins import fsub as fsub_plugin
+
+        self.assertTrue(
+            hasattr(fsub_plugin, "_maintenance_callback_guard"),
+            "Expected _maintenance_callback_guard in violetmusic.plugins.fsub",
+        )
+        orig_maint = db.maintenance_mode
+        try:
+            db.maintenance_mode = True
+            query = SimpleNamespace(
+                from_user=SimpleNamespace(id=999888777, is_bot=False),
+                answer=AsyncMock(),
+            )
+            with self.assertRaises(StopPropagation):
+                await fsub_plugin._maintenance_callback_guard(None, query)
+            query.answer.assert_awaited_once()
+
+            sudo_id = 123456789
+            with patch.object(app, "sudoers", {sudo_id}):
+                sudo_query = SimpleNamespace(
+                    from_user=SimpleNamespace(id=sudo_id, is_bot=False),
+                    answer=AsyncMock(),
+                )
+                await fsub_plugin._maintenance_callback_guard(None, sudo_query)
+                sudo_query.answer.assert_not_awaited()
+        finally:
+            db.maintenance_mode = orig_maint
+
+    async def test_blacklist_negative_group_id_not_added_to_bl_users(self):
+        from violetmusic import app
+        from violetmusic.plugins import blacklist as bl_plugin
+
+        neg_group_id = -123456789
+        fake_bl_users = set()
+        m = SimpleNamespace(
+            command=["blacklist", str(neg_group_id)],
+            reply_to_message=None,
+            chat=SimpleNamespace(id=-100888333),
+            from_user=SimpleNamespace(id=111222333),
+            reply_text=AsyncMock(),
+            lang={
+                "bl_usage": "usage",
+                "bl_invalid": "invalid",
+                "bl_already": "already",
+                "bl_added": "added",
+            },
+        )
+        with patch.object(app, "bl_users", fake_bl_users), \
+             patch.object(db, "add_blacklist", new_callable=AsyncMock) as mock_add_bl:
+            await bl_plugin._blacklist(None, m)
+        mock_add_bl.assert_awaited_once_with(neg_group_id)
+        self.assertNotIn(neg_group_id, fake_bl_users)
+
 
 if __name__ == "__main__":
     unittest.main()

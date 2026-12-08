@@ -2,6 +2,7 @@
 # Violet Music
 
 
+import os
 import time
 from pyrogram import filters, types
 
@@ -79,11 +80,12 @@ async def _seek(_, m: types.Message):
             )
 
         sent = await m.reply_text(m.lang["play_seeking"])
-        if media.file_path and media.file_path.startswith(("http://", "https://")) and media.id:
-            cached = await get_valid_cached_audio(f"{media.id}:audio") if not media.video else None
-            local_path = cached or await yt.download(media.id, video=media.video)
-            if local_path:
-                media.file_path = local_path
+        is_remote = bool(media.file_path and media.file_path.startswith(("http://", "https://")))
+        if (is_remote or not media.file_path or not os.path.isfile(media.file_path)) and media.id:
+            media.file_path = None
+            resolved_path = await anon.resolve_playable_path(media)
+            if resolved_path:
+                media.file_path = resolved_path
 
         await anon.play_media(m.chat.id, sent, media, target)
         media.time = target

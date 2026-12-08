@@ -48,11 +48,20 @@ rel_hist = {}
 @app.on_message(filters.command(["admincache", "reload"]) & filters.group & ~app.bl_users)
 @lang.language()
 async def _admincache(_, m: types.Message):
+    if not m.from_user:
+        return
+
+    now = time.time()
+    if len(rel_hist) > 512:
+        expired = [uid for uid, exp in rel_hist.items() if exp <= now]
+        for uid in expired:
+            rel_hist.pop(uid, None)
+
     if m.from_user.id in rel_hist:
-        if time.time() < rel_hist[m.from_user.id]:
+        if now < rel_hist[m.from_user.id]:
             return await m.reply_text(m.lang["admin_cache_wait"])
 
-    rel_hist[m.from_user.id] = time.time() + 600
+    rel_hist[m.from_user.id] = now + 600
     sent = await m.reply_text(m.lang["admin_cache_reloading"])
     await db.get_admins(m.chat.id, reload=True)
     await utils.safe_edit_message(

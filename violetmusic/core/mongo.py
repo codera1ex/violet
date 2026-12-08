@@ -343,7 +343,7 @@ class Database:
                 return row["num"] if row else None
 
             num = await self._run(_q, chat_id)
-            if num is None or num > len(anon.clients):
+            if num is None or num < 1 or num > len(anon.clients):
                 num = await self.set_assistant(chat_id)
             self.assistant[chat_id] = num
 

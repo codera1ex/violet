@@ -133,7 +133,7 @@ async def _controls(_, query: types.CallbackQuery):
                 query, f"⏭ Vote-skipped ({req}/{req})!"
             )
             anon.clear_skip_votes(chat_id)
-            await anon.play_next(chat_id)
+            await anon.play_next(chat_id, bypass_loop=True)
             await utils.safe_send(
                 chat_id,
                 f"⏭ 𝖵𝗈𝗍𝖾-𝗌𝗄𝗂𝗉𝗉𝖾𝖽 ({req}/{req}) · 𝖻𝗒 {user}",
@@ -193,7 +193,7 @@ async def _controls(_, query: types.CallbackQuery):
 
         elif action == "skip":
             await utils.safe_answer_callback(query, "‣‣I Skipped to next track")
-            await anon.play_next(chat_id)
+            await anon.play_next(chat_id, bypass_loop=True)
             status = query.lang["skipped"]
             reply = query.lang["play_skipped"].format(user)
 
@@ -322,7 +322,7 @@ async def _voteskip_cast(_, query: types.CallbackQuery):
         if v_status == "passed":
             await utils.safe_answer_callback(query, f"⏭ Vote-skipped ({req}/{req})!")
             anon.clear_skip_votes(chat_id)
-            await anon.play_next(chat_id)
+            await anon.play_next(chat_id, bypass_loop=True)
             return await utils.safe_edit_message(
                 query.message,
                 f"⏭ 𝖵𝗈𝗍𝖾-𝗌𝗄𝗂𝗉𝗉𝖾𝖽 ({req}/{req}) · 𝖻𝗒 {mention}",

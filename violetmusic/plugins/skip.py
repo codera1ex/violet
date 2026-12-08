@@ -26,7 +26,7 @@ async def _skip(_, m: types.Message):
 
         if m.command[0] != "voteskip":
             if is_privileged:
-                await anon.play_next(chat_id)
+                await anon.play_next(chat_id, bypass_loop=True)
                 return await m.reply_text(
                     m.lang["play_skipped"].format(m.from_user.mention)
                 )
@@ -59,7 +59,7 @@ async def _skip(_, m: types.Message):
 
         if status == "passed":
             anon.clear_skip_votes(chat_id)
-            await anon.play_next(chat_id)
+            await anon.play_next(chat_id, bypass_loop=True)
             return await m.reply_text(
                 f"⏭ 𝖵𝗈𝗍𝖾-𝗌𝗄𝗂𝗉𝗉𝖾𝖽 ({req}/{req}) · 𝖻𝗒 {mention}"
             )

@@ -26,6 +26,9 @@ def admin_check(func):
         if chat.type == enums.ChatType.PRIVATE:
             return await func(_, update, *args, **kwargs)
 
+        if not update.from_user:
+            return False
+
         user_id = update.from_user.id
         admins = await db.get_admins(chat.id)
 
@@ -48,6 +51,9 @@ def can_manage_vc(func):
             if isinstance(update, types.Message)
             else update.message.chat.id
         )
+        if not update.from_user:
+            return False
+
         user_id = update.from_user.id
 
         if user_id in app.sudoers:

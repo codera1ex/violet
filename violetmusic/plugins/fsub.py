@@ -117,6 +117,22 @@ async def _maintenance_guard(_, m: types.Message):
         raise StopPropagation
 
 
+@app.on_callback_query(group=-2)
+async def _maintenance_callback_guard(_, query: types.CallbackQuery):
+    if not await db.get_maintenance_mode():
+        return
+    if not query.from_user or query.from_user.is_bot:
+        return
+    if query.from_user.id == config.OWNER_ID or query.from_user.id in app.sudoers:
+        return
+    bot_name = getattr(app, "name", "Bot")
+    await query.answer(
+        f"{bot_name} is currently under maintenance. Please try again shortly.",
+        show_alert=True,
+    )
+    raise StopPropagation
+
+
 @app.on_message(filters.private & ~filters.bot & ~filters.service, group=-1)
 async def _dm_force_join(_, m: types.Message):
     if not m.from_user or m.from_user.is_bot:
