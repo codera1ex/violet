@@ -18,16 +18,17 @@ def admin_check(func):
             else:
                 return await update.answer(text, show_alert=True)
 
-        chat = (
-            update.chat
-            if isinstance(update, types.Message)
-            else update.message.chat
+        if not getattr(update, "from_user", None):
+            return False
+
+        chat = getattr(update, "chat", None) or getattr(
+            getattr(update, "message", None), "chat", None
         )
+        if chat is None:
+            return False
+
         if chat.type == enums.ChatType.PRIVATE:
             return await func(_, update, *args, **kwargs)
-
-        if not update.from_user:
-            return False
 
         user_id = update.from_user.id
         admins = await db.get_admins(chat.id)
@@ -46,14 +47,16 @@ def admin_check(func):
 def can_manage_vc(func):
     @wraps(func)
     async def wrapper(_, update: types.Message | types.CallbackQuery, *args, **kwargs):
-        chat_id = (
-            update.chat.id
-            if isinstance(update, types.Message)
-            else update.message.chat.id
-        )
-        if not update.from_user:
+        if not getattr(update, "from_user", None):
             return False
 
+        chat = getattr(update, "chat", None) or getattr(
+            getattr(update, "message", None), "chat", None
+        )
+        if chat is None:
+            return False
+
+        chat_id = chat.id
         user_id = update.from_user.id
 
         if user_id in app.sudoers:

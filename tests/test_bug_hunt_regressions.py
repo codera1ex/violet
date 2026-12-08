@@ -505,6 +505,17 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await wrapped_vc(None, anon_msg))
         await auth_plugin._admincache(None, anon_msg)
 
+        # Also verify behavior when types.Message is a real class (not a stub) and when chat is missing
+        class _FakeRealMessage:
+            pass
+
+        no_chat_update = SimpleNamespace(from_user=None, message=None)
+        with patch("violetmusic.helpers._admins.types.Message", _FakeRealMessage):
+            self.assertFalse(await wrapped_admin(None, anon_msg))
+            self.assertFalse(await wrapped_vc(None, anon_msg))
+            self.assertFalse(await wrapped_admin(None, no_chat_update))
+            self.assertFalse(await wrapped_vc(None, no_chat_update))
+
     async def test_delsudo_cannot_remove_owner(self):
         from violetmusic import app
         from violetmusic.plugins import sudoers as sudoers_plugin
