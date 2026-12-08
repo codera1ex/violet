@@ -150,6 +150,13 @@ async def _controls(_, query: types.CallbackQuery):
                 query, query.lang["not_playing"], show_alert=True
             )
 
+        if not qaction and action in ("pause", "resume", "skip", "replay", "stop"):
+            curr = queue.get_current(chat_id)
+            if curr and curr.message_id and query.message.id != curr.message_id:
+                return await utils.safe_answer_callback(
+                    query, query.lang["play_expired"], show_alert=True
+                )
+
         status = None
         reply = None
 
@@ -215,12 +222,16 @@ async def _controls(_, query: types.CallbackQuery):
                 )
 
             await utils.safe_answer_callback(query, "▶ Playing queued track now")
-            m_id = queue.get_current(chat_id).message_id
+            curr = queue.get_current(chat_id)
+            m_id = curr.message_id if curr else None
+            anon.bump_generation(chat_id)
             queue.force_add(chat_id, media, remove=pos)
             try:
-                await app.delete_messages(
-                    chat_id=chat_id, message_ids=[m_id, media.message_id], revoke=True
-                )
+                del_ids = [mid for mid in (m_id, media.message_id) if mid]
+                if del_ids:
+                    await app.delete_messages(
+                        chat_id=chat_id, message_ids=del_ids, revoke=True
+                    )
                 media.message_id = None
             except Exception:
                 pass
@@ -228,12 +239,18 @@ async def _controls(_, query: types.CallbackQuery):
             msg = await app.send_message(chat_id=chat_id, text=query.lang["play_next"])
             if not media.file_path:
                 media.file_path = await anon.resolve_playable_path(media)
+            if not media.file_path:
+                return await utils.safe_edit_message(msg, query.lang["play_expired"])
             media.message_id = msg.id
             return await anon.play_media(chat_id, msg, media)
 
         elif action == "replay":
-            await utils.safe_answer_callback(query, "🔁 Replaying from 00:00")
             media = queue.get_current(chat_id)
+            if not media:
+                return await utils.safe_answer_callback(
+                    query, query.lang["not_playing"], show_alert=True
+                )
+            await utils.safe_answer_callback(query, "🔁 Replaying from 00:00")
             media.user = user
             await anon.replay(chat_id)
             status = query.lang["replayed"]

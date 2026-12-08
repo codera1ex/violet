@@ -492,7 +492,7 @@ class Database:
                 ).fetchone()
                 if row and row["autoplay"] is not None:
                     return bool(row["autoplay"])
-                return config.AUTOPLAY_DEFAULT
+                return getattr(config, "AUTOPLAY_DEFAULT", True)
 
             self.autoplay[chat_id] = await self._run(_q, chat_id)
         return self.autoplay[chat_id]

@@ -500,6 +500,17 @@ class TgCall(PyTgCalls):
             return await self.play_next(chat_id)
 
         is_remote = media.file_path.startswith(("http://", "https://"))
+        if not is_remote and (not os.path.isfile(media.file_path) or os.path.getsize(media.file_path) <= 10240):
+            logger.warning(
+                "Invalid or empty local audio file in chat=%s (%s): %s",
+                chat_id,
+                media.id,
+                media.file_path,
+            )
+            await utils.safe_edit_message(
+                message, _lang["error_no_file"].format(config.SUPPORT_CHAT)
+            )
+            return await self.play_next(chat_id, allow_autoplay=False)
 
         def _build_stream(path: str, remote_flag: bool) -> types.MediaStream:
             ff_parts = []
@@ -704,6 +715,8 @@ class TgCall(PyTgCalls):
             return
 
         media = queue.get_current(chat_id)
+        if not media:
+            return
         _lang = await lang.get_lang(chat_id)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_again"])
         media.message_id = msg.id

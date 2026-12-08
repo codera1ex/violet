@@ -223,6 +223,58 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertIn(-1001, u._chat_locks)
         self.assertIn(-1005, u._chat_locks)
 
+    async def test_replay_returns_safely_when_queue_empty(self):
+        chat_id = -100777111222
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        calls = TgCall()
+        # Must not raise AttributeError when queue.get_current(chat_id) is None
+        await calls.replay(chat_id)
+
+    async def test_play_media_rejects_zero_byte_local_file(self):
+        chat_id = -100777111333
+        calls = TgCall()
+        empty_file = self.tmp_path / "corrupt.opus"
+        empty_file.write_bytes(b"")
+        media = Track(
+            id="corrupt0001",
+            title="Corrupt Track",
+            duration_sec=120,
+            file_path=str(empty_file),
+            video=False,
+        )
+        msg = SimpleNamespace(id=111)
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock) as mock_ast, \
+             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock), \
+             patch.object(calls, "play_next", new_callable=AsyncMock) as mock_next:
+            await calls.play_media(chat_id, msg, media)
+
+        mock_ast.return_value.play.assert_not_called()
+        mock_next.assert_awaited_once()
+        self.assertEqual(mock_next.call_args.kwargs.get("allow_autoplay"), False)
+
+    async def test_stale_now_playing_callback_is_rejected(self):
+        from violetmusic.plugins import callbacks
+
+        chat_id = -100777111444
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        queue.add(chat_id, Track(id="newTrack001", title="New Track", message_id=999))
+
+        query = SimpleNamespace(
+            data=f"controls skip {chat_id}",
+            from_user=SimpleNamespace(id=1, mention="@admin"),
+            message=SimpleNamespace(id=100, chat=SimpleNamespace(id=chat_id)),
+            lang={"play_expired": "Expired", "user_no_perms": "No perms", "not_playing": "Not playing"},
+        )
+        with patch("violetmusic.plugins.callbacks.app.sudoers", {1}), \
+             patch("violetmusic.plugins.callbacks.utils.safe_answer_callback", new_callable=AsyncMock) as mock_ans, \
+             patch("violetmusic.plugins.callbacks.anon.play_next", new_callable=AsyncMock) as mock_next:
+            await callbacks._controls(None, query)
+
+        mock_next.assert_not_awaited()
+        mock_ans.assert_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
