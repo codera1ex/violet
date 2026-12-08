@@ -1215,6 +1215,56 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slow_calls[0].args[3], "active_switch")
         self.assertEqual(slow_calls[0].args[5], "HIGH")
 
+    async def test_pytgcalls_audio_quality_baseline_and_ffmpeg_diagnostics(self):
+        import inspect
+        import os
+        from violetmusic.core import perf
+        import violetmusic.core.calls as calls_mod
+
+        details = TgCall.inspect_pytgcalls_audio_quality()
+        self.assertEqual(details["requested"], "HIGH")
+        self.assertNotEqual(details["requested"], "MEDIUM")
+
+        perf.set_active_ffmpeg_pid(os.getpid())
+        try:
+            diag = perf.get_ffmpeg_diagnostics()
+            self.assertEqual(diag["pid"], os.getpid())
+            self.assertGreaterEqual(diag["elapsed_s"], 0.0)
+        finally:
+            perf.set_active_ffmpeg_pid(None)
+
+        src = inspect.getsource(calls_mod.TgCall.play_media)
+        self.assertIn("-threads 1 -probesize 65536 -analyzeduration 250000", src)
+        self.assertNotIn("-af ", src)
+
+    async def test_autoplay_stage_b_settles_before_cold_download(self):
+        import asyncio
+
+        chat_id = -100777999003
+        await db.set_autoplay(chat_id, True)
+        calls = TgCall()
+        calls.AUTOPLAY_STAGE_B_SETTLE_SEC = 0.06
+        curr = Track(id="currSett01", title="Current Song", duration_sec=180, video=False)
+        uncached = Track(id="uncachStgB1", title="Uncached Stage B", duration_sec=190, video=False)
+        events = []
+
+        async def _fake_resolve(cand, cache_only=False, **kwargs):
+            if cache_only:
+                events.append("stage_a")
+                return None
+            events.append("stage_b")
+            return str(self.tmp_path / "stage_b.m4a")
+
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.yt.search_related_candidates", new_callable=AsyncMock, return_value=[uncached]), \
+             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve):
+            calls.schedule_autoplay_prefetch(chat_id, curr)
+            await asyncio.sleep(0.02)
+            self.assertEqual(events, ["stage_a"])
+            await calls._autoplay_prefetch_tasks[chat_id]
+
+        self.assertEqual(events, ["stage_a", "stage_b"])
+
 
 if __name__ == "__main__":
     unittest.main()

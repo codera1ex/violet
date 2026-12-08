@@ -282,12 +282,51 @@ def record_metric(name: str, ms: float) -> None:
         buf.append(float(ms))
 
 
+_active_ffmpeg_proc: dict[str, int | float | None] = {
+    "pid": None,
+    "started_at": 0.0,
+}
+
+
+def set_active_ffmpeg_pid(pid: int | None) -> None:
+    if pid is None:
+        _active_ffmpeg_proc["pid"] = None
+        _active_ffmpeg_proc["started_at"] = 0.0
+    else:
+        _active_ffmpeg_proc["pid"] = int(pid)
+        _active_ffmpeg_proc["started_at"] = time.monotonic()
+
+
+def get_ffmpeg_diagnostics() -> dict[str, int | float | None]:
+    pid = _active_ffmpeg_proc.get("pid")
+    started = float(_active_ffmpeg_proc.get("started_at") or 0.0)
+    cpu_pct: float | None = None
+    if isinstance(pid, int) and pid > 0:
+        try:
+            import psutil
+
+            proc = psutil.Process(pid)
+            if proc.is_running():
+                cpu_pct = round(proc.cpu_percent(interval=None), 1)
+        except Exception:
+            cpu_pct = None
+    elapsed_s = round(max(0.0, time.monotonic() - started), 2) if pid and started else 0.0
+    return {
+        "active_ffmpeg": int(_counters.get("active_ffmpeg", 0)),
+        "pid": pid if isinstance(pid, int) else None,
+        "cpu_pct": cpu_pct,
+        "elapsed_s": elapsed_s,
+    }
+
+
 def inc_ffmpeg() -> None:
     _counters["active_ffmpeg"] += 1
 
 
 def dec_ffmpeg() -> None:
     _counters["active_ffmpeg"] = max(0, _counters["active_ffmpeg"] - 1)
+    if _counters["active_ffmpeg"] == 0:
+        set_active_ffmpeg_pid(None)
 
 
 def record_cache_hit() -> None:

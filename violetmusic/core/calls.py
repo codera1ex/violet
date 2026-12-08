@@ -22,6 +22,7 @@ from violetmusic.core.perf import (
     PRIORITY_HIGH,
     PRIORITY_LOW,
     PRIORITY_MEDIUM,
+    get_ffmpeg_diagnostics,
     playback_transition,
     record_cache_hit,
     record_cache_invalidation,
@@ -60,6 +61,7 @@ class TgCall(PyTgCalls):
         self._last_tgcalls_play_ts: dict[int, float] = {}
         self.TG_CACHE_DL_TIMEOUT = 4.5
         self.TG_CACHE_PREFETCH_DL_TIMEOUT = 8.0
+        self.AUTOPLAY_STAGE_B_SETTLE_SEC = 2.5
 
     async def _pace_tgcalls_play(self, client, min_interval: float = 0.06) -> None:
         loop = asyncio.get_running_loop()
@@ -399,8 +401,12 @@ class TgCall(PyTgCalls):
                         return
 
                 # Stage B: Uncached -> deferred Priority 2 (LOW) background transcode
+                if self.AUTOPLAY_STAGE_B_SETTLE_SEC > 0:
+                    await asyncio.sleep(self.AUTOPLAY_STAGE_B_SETTLE_SEC)
                 await wait_for_playback_idle(timeout=4.0)
                 if self.get_generation(chat_id) != expected_gen:
+                    return
+                if not await self._has_human_listeners(chat_id):
                     return
                 top_cand = candidates[0]
                 prepared = await self.resolve_playable_path(
@@ -757,14 +763,18 @@ class TgCall(PyTgCalls):
             src_label: str, was_active: bool, qual_name: str, elapsed_ms: float
         ) -> None:
             if elapsed_ms > 500.0:
+                diag = get_ffmpeg_diagnostics()
                 logger.warning(
-                    "Slow tgcalls_play detected chat=%s id=%s state=%s source=%s quality=%s elapsed=%.0fms",
+                    "Slow tgcalls_play detected chat=%s id=%s state=%s source=%s quality=%s elapsed=%.0fms bg_ffmpeg=%s bg_pid=%s bg_cpu=%s",
                     chat_id,
                     media.id,
                     "active_switch" if was_active else "cold_join",
                     src_label,
                     qual_name,
                     elapsed_ms,
+                    diag["active_ffmpeg"],
+                    diag["pid"],
+                    diag["cpu_pct"],
                 )
 
         quality_name = str(
@@ -785,8 +795,10 @@ class TgCall(PyTgCalls):
                 ff_parts.append(
                     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -probesize 131072 -analyzeduration 500000"
                 )
-            else:
+            elif media.video:
                 ff_parts.append("-probesize 65536 -analyzeduration 250000")
+            else:
+                ff_parts.append("-threads 1 -probesize 65536 -analyzeduration 250000")
             return types.MediaStream(
                 media_path=path,
                 audio_parameters=audio_quality,
@@ -895,14 +907,24 @@ class TgCall(PyTgCalls):
                     self.schedule_autoplay_prefetch(chat_id, media)
                 total_ms = (time.perf_counter() - t0) * 1000
                 record_metric("play_media_ms", total_ms)
+                diag = get_ffmpeg_diagnostics()
+                ext_tag = (
+                    "remote"
+                    if is_remote
+                    else (Path(media.file_path).suffix.lstrip(".") or "file")
+                )
                 logger.info(
-                    "play_media chat=%s id=%s source=%s prep=%.0fms tgcalls_play=%.0fms total=%.0fms",
+                    "play_media chat=%s id=%s source=%s/%s quality=%s prep=%.0fms tgcalls_play=%.0fms total=%.0fms bg_ffmpeg=%s bg_pid=%s",
                     chat_id,
                     media.id,
                     source_label,
+                    ext_tag,
+                    effective_quality_name,
                     prep_ms,
                     tgcalls_play_ms,
                     total_ms,
+                    diag["active_ffmpeg"],
+                    diag["pid"],
                 )
 
                 _mood = yt.detect_mood(
@@ -1320,7 +1342,46 @@ class TgCall(PyTgCalls):
                         self.handle_assistant_mute_state(update.chat_id, is_muted)
 
 
+    @staticmethod
+    def inspect_pytgcalls_audio_quality() -> dict[str, str]:
+        requested = str(getattr(config, "VC_AUDIO_QUALITY", "HIGH") or "HIGH").strip().upper()
+        if requested == "MEDIUM":
+            logger.warning(
+                "VC_AUDIO_QUALITY=MEDIUM may downgrade VC audio to mono; HIGH is recommended."
+            )
+        resolved = getattr(types.AudioQuality, requested, None)
+        if resolved is None:
+            logger.warning(
+                "Invalid VC_AUDIO_QUALITY=%s for PyTgCalls; falling back to HIGH.",
+                requested,
+            )
+            requested = "HIGH"
+            resolved = getattr(types.AudioQuality, "HIGH", None)
+        details: dict[str, str] = {"requested": requested, "resolved": str(resolved)}
+        raw_val = getattr(resolved, "value", resolved)
+        sr = getattr(raw_val, "bitrate", None) or getattr(resolved, "sample_rate", None)
+        ch = getattr(raw_val, "channels", None) or getattr(resolved, "channels", None)
+        if isinstance(raw_val, tuple) and len(raw_val) >= 2:
+            sr, ch = raw_val[0], raw_val[1]
+        if sr is not None or ch is not None:
+            details["sample_rate_or_bitrate"] = str(sr)
+            details["channels"] = str(ch)
+        try:
+            import pytgcalls as _ptg
+
+            details["pytgcalls_version"] = str(getattr(_ptg, "__version__", "unknown"))
+        except Exception:
+            details["pytgcalls_version"] = "unknown"
+        logger.info(
+            "PyTgCalls audio_quality baseline: pytgcalls=%s quality=%s details=%s",
+            details["pytgcalls_version"],
+            details["requested"],
+            details["resolved"],
+        )
+        return details
+
     async def boot(self) -> None:
+        self.inspect_pytgcalls_audio_quality()
         PyTgCallsSession.notice_displayed = True
         for ub in userbot.clients:
             client = PyTgCalls(ub, cache_duration=100)

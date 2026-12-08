@@ -86,7 +86,8 @@ _schedule_prefetch = schedule_prefetch
 @app.on_message(filters.video_chat_started, group=19)
 @app.on_message(filters.video_chat_ended, group=20)
 async def _watcher_vc(_, m: types.Message):
-    await anon.stop(m.chat.id)
+    async with utils.get_chat_lock(m.chat.id):
+        await anon.stop(m.chat.id)
 
 
 async def auto_leave():

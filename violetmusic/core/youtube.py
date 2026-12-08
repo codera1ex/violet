@@ -36,6 +36,7 @@ from violetmusic.core.perf import (
     record_metric,
     record_upload_failure,
     record_upload_success,
+    set_active_ffmpeg_pid,
     set_pending_uploads,
     spawn_tracked_task,
     wait_for_playback_idle,
@@ -59,6 +60,7 @@ def _run_ffmpeg_throttled(cmd: list[str], timeout: int = 120):
             stderr=subprocess.PIPE,
             text=True,
         )
+        set_active_ffmpeg_pid(proc.pid)
         try:
             os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
         except OSError:
@@ -69,6 +71,8 @@ def _run_ffmpeg_throttled(cmd: list[str], timeout: int = 120):
             proc.kill()
             proc.communicate()
             raise
+        finally:
+            set_active_ffmpeg_pid(None)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
@@ -1597,7 +1601,7 @@ class YouTube:
                 "extractor_retries": 1,
                 "retries": 1,
                 "fragment_retries": 1,
-                "concurrent_fragment_downloads": 4,
+                "concurrent_fragment_downloads": 1 if use_prefetch_sem else 4,
                 "geo_bypass": True,
                 "no_warnings": True,
                 "no_color": True,
