@@ -45,8 +45,8 @@ async def main():
     logger.info(f"Loaded {len(all_modules)} modules.")
 
     startup_io = []
-    if config.COOKIES_URL:
-        startup_io.append(yt.save_cookies(config.COOKIES_URL))
+    if getattr(config, "COOKIES_URL", None):
+        startup_io.append(yt.save_cookies(getattr(config, "COOKIES_URL", None)))
     if yt.api:
         startup_io.append(yt.api.get_session())
     if startup_io:
