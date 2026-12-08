@@ -28,8 +28,8 @@ class Config:
         self.SQLITE_PATH = getenv("SQLITE_PATH", "downloads/cache_audio/violetmusic.db")
         self.CACHE_TTL_DAYS = max(1, int(getenv("CACHE_TTL_DAYS", 7)))
 
-        raw_bitrate = getenv("AUDIO_BITRATE", "192k").strip().lower()
-        self.AUDIO_BITRATE = raw_bitrate if _BITRATE_RE.match(raw_bitrate) else "192k"
+        raw_bitrate = getenv("AUDIO_BITRATE", "160k").strip().lower()
+        self.AUDIO_BITRATE = raw_bitrate if _BITRATE_RE.match(raw_bitrate) else "160k"
         self.AUDIO_SAMPLE_RATE = int(getenv("AUDIO_SAMPLE_RATE", 48000))
         if self.AUDIO_SAMPLE_RATE not in (8000, 12000, 16000, 24000, 48000):
             self.AUDIO_SAMPLE_RATE = 48000
@@ -62,6 +62,10 @@ class Config:
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
         self.AUTO_END: bool = getenv("AUTO_END", "True").lower() == "true"
         self.VC_IDLE_GRACE: int = max(15, int(getenv("VC_IDLE_GRACE", 60)))
+        self.VC_MUTE_LEAVE_SECONDS: int = max(15, int(getenv("VC_MUTE_LEAVE_SECONDS", 150)))
+        self.ASSISTANT_LEAVE_INACTIVE_SECONDS: int = max(
+            60, int(getenv("ASSISTANT_LEAVE_INACTIVE_SECONDS", 1800))
+        )
         self.AUTOPLAY_DEFAULT: bool = getenv("AUTOPLAY_DEFAULT", "True").lower() == "true"
         self.AUTOPLAY_MAX_CONSECUTIVE: int = max(1, int(getenv("AUTOPLAY_MAX_CONSECUTIVE", 15)))
 

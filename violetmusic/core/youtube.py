@@ -785,20 +785,21 @@ class YouTube:
                 "-vbr",
                 "on",
                 "-compression_level",
-                "5",
+                "10",
                 "-application",
                 "audio",
             ]
             if with_filters:
                 filters = []
                 if config.AUDIO_VIBE_ENHANCE:
-                    filters.extend(mood_filters)
-                if config.AUDIO_PEAK_PROTECT and not any(
-                    f.startswith("alimiter=") for f in filters
-                ):
+                    filters.extend(
+                        f for f in mood_filters if not f.startswith("alimiter=")
+                    )
+                if config.AUDIO_VIBE_ENHANCE or config.AUDIO_PEAK_PROTECT:
+                    filters.append("loudnorm=I=-14:TP=-1.0:LRA=11")
                     filters.append("alimiter=limit=0.95:attack=5:release=50")
+                    filters.append(f"aresample={config.AUDIO_SAMPLE_RATE}")
                 if filters:
-                    filters.insert(0, f"aresample={config.AUDIO_SAMPLE_RATE}")
                     base.extend(["-af", ",".join(filters)])
             base.append(str(tmp_path))
             return base

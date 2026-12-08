@@ -442,9 +442,12 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(captured_cmds), 1)
         cmd_str = " ".join(captured_cmds[0])
         self.assertIn("libopus", cmd_str)
-        self.assertIn("192k", cmd_str)
+        self.assertIn(config.AUDIO_BITRATE, cmd_str)
         self.assertIn("48000", cmd_str)
+        self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
         self.assertIn("alimiter=", cmd_str)
+        self.assertIn("aresample=48000", cmd_str)
+        self.assertIn("-compression_level 10", cmd_str)
         self.assertIn("equalizer=", cmd_str)
 
     async def test_replay_reresolves_missing_local_file(self):
@@ -711,6 +714,84 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(cfg.VC_IDLE_GRACE, 15)
         self.assertIsInstance(cfg.AUTOPLAY_DEFAULT, bool)
         self.assertGreaterEqual(cfg.AUTOPLAY_MAX_CONSECUTIVE, 1)
+        self.assertEqual(cfg.AUDIO_BITRATE, "160k")
+        self.assertGreaterEqual(cfg.VC_MUTE_LEAVE_SECONDS, 15)
+        self.assertGreaterEqual(cfg.ASSISTANT_LEAVE_INACTIVE_SECONDS, 60)
+
+    async def test_mute_watchdog_cancels_on_unmute_and_leaves_on_timeout(self):
+        import asyncio
+
+        chat_id = -100777444001
+        await db.add_call(chat_id)
+        calls = TgCall()
+
+        with patch.object(calls, "stop", new_callable=AsyncMock) as mock_stop:
+            calls.handle_assistant_mute_state(chat_id, True)
+            self.assertIn(chat_id, calls._mute_leave_tasks)
+            calls.handle_assistant_mute_state(chat_id, False)
+            await asyncio.sleep(0)
+            self.assertNotIn(chat_id, calls._mute_leave_tasks)
+            mock_stop.assert_not_awaited()
+
+            calls.schedule_mute_leave(chat_id, delay=0.01)
+            await asyncio.sleep(0.05)
+            mock_stop.assert_awaited_once_with(chat_id)
+
+    async def test_group_inactive_leave_cancels_on_play_and_protects_storage(self):
+        import asyncio
+
+        calls = TgCall()
+        protected_id = config.STORAGE_CHANNEL_ID or -100999888777
+        with patch.object(config, "STORAGE_CHANNEL_ID", protected_id):
+            calls.schedule_group_leave(protected_id, delay=0.01)
+            self.assertNotIn(protected_id, calls._group_leave_tasks)
+
+        chat_id = -100777444002
+        fake_ub = SimpleNamespace(leave_chat=AsyncMock())
+        with patch("violetmusic.core.calls.db.get_client", new_callable=AsyncMock, return_value=fake_ub):
+            calls.schedule_group_leave(chat_id, delay=0.05)
+            self.assertIn(chat_id, calls._group_leave_tasks)
+            calls.cancel_group_leave(chat_id)
+            await asyncio.sleep(0.08)
+            fake_ub.leave_chat.assert_not_awaited()
+
+            calls.schedule_group_leave(chat_id, delay=0.01)
+            await asyncio.sleep(0.05)
+            fake_ub.leave_chat.assert_awaited_once_with(chat_id)
+
+    async def test_extract_audio_sync_spotify_mastering_chain(self):
+        from config import Config
+
+        fresh_cfg = Config()
+        self.assertEqual(fresh_cfg.AUDIO_BITRATE, "160k")
+        yt_inst = YouTube()
+        src = self.tmp_path / "spotify_in.webm"
+        src.write_bytes(b"12345")
+        captured_cmds = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(b"OggS" + b"0" * 20480)
+            return SimpleNamespace(returncode=0, stderr="")
+
+        with patch.object(config, "AUDIO_BITRATE", "160k"), \
+             patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
+             patch.object(config, "AUDIO_PEAK_PROTECT", True), \
+             patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
+            out = yt_inst._extract_audio_sync(str(src), "spotVid0001", title="Romantic Song", artist="Atif")
+
+        self.assertIsNotNone(out)
+        cmd_str = " ".join(captured_cmds[0])
+        self.assertIn("-c:a libopus", cmd_str)
+        self.assertIn("-ar 48000", cmd_str)
+        self.assertIn("-ac 2", cmd_str)
+        self.assertIn("-b:a 160k", cmd_str)
+        self.assertIn("-vbr on", cmd_str)
+        self.assertIn("-compression_level 10", cmd_str)
+        self.assertIn("-application audio", cmd_str)
+        self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
+        self.assertIn("alimiter=limit=0.95:attack=5:release=50", cmd_str)
+        self.assertIn("aresample=48000", cmd_str)
 
 
 if __name__ == "__main__":

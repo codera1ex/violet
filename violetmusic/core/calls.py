@@ -49,6 +49,8 @@ class TgCall(PyTgCalls):
         self._vc_join_locks: dict[int, asyncio.Lock] = {}
         self._chat_generation: dict[int, int] = defaultdict(int)
         self._idle_leave_tasks: dict[int, asyncio.Task] = {}
+        self._mute_leave_tasks: dict[int, asyncio.Task] = {}
+        self._group_leave_tasks: dict[int, asyncio.Task] = {}
         self._active_playback_files: dict[str, int] = {}
         self._chat_active_file: dict[int, str] = {}
 
@@ -141,6 +143,124 @@ class TgCall(PyTgCalls):
             lambda done_t, cid=chat_id: (
                 self._idle_leave_tasks.pop(cid, None)
                 if self._idle_leave_tasks.get(cid) is done_t
+                else None
+            )
+        )
+
+    def cancel_mute_leave(self, chat_id: int) -> None:
+        task = self._mute_leave_tasks.pop(chat_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_mute_leave(self, chat_id: int, delay: int | None = None) -> None:
+        existing = self._mute_leave_tasks.get(chat_id)
+        if existing is not None and not existing.done():
+            return
+        wait_sec = (
+            delay
+            if delay is not None
+            else getattr(config, "VC_MUTE_LEAVE_SECONDS", 150)
+        )
+
+        async def _mute_leave() -> None:
+            try:
+                await asyncio.sleep(wait_sec)
+                async with utils.get_chat_lock(chat_id):
+                    if not await db.get_call(chat_id):
+                        return
+                    logger.info("vc_auto_leave_muted chat_id=%s", chat_id)
+                    await self.stop(chat_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Mute VC leave error in %s: %s", chat_id, sanitize_error(ex))
+
+        task = spawn_tracked_task(_mute_leave(), name=f"mute_leave:{chat_id}")
+        self._mute_leave_tasks[chat_id] = task
+        task.add_done_callback(
+            lambda done_t, cid=chat_id: (
+                self._mute_leave_tasks.pop(cid, None)
+                if self._mute_leave_tasks.get(cid) is done_t
+                else None
+            )
+        )
+
+    def handle_assistant_mute_state(self, chat_id: int, muted: bool) -> None:
+        if muted:
+            if chat_id in db.active_calls or chat_id in self._assistant_vc_connected:
+                self.schedule_mute_leave(chat_id)
+        else:
+            self.cancel_mute_leave(chat_id)
+
+    @staticmethod
+    def _is_protected_chat(chat_id: int) -> bool:
+        if chat_id >= 0:
+            return True
+        protected: set[int] = {0}
+        for attr in ("STORAGE_CHANNEL_ID", "LOGGER_ID", "LOG_GROUP_ID"):
+            val = getattr(config, attr, 0)
+            if isinstance(val, int) and val != 0:
+                protected.add(val)
+        for attr in ("SUPPORT_CHAT", "SUPPORT_CHANNEL"):
+            val = getattr(config, attr, None)
+            if isinstance(val, int) and val != 0:
+                protected.add(val)
+        logger_id = getattr(app, "logger", 0)
+        if isinstance(logger_id, int) and logger_id != 0:
+            protected.add(logger_id)
+        return chat_id in protected
+
+    def cancel_group_leave(self, chat_id: int) -> None:
+        task = self._group_leave_tasks.pop(chat_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_group_leave(self, chat_id: int, delay: int | None = None) -> None:
+        if self._is_protected_chat(chat_id):
+            return
+        self.cancel_group_leave(chat_id)
+        wait_sec = (
+            delay
+            if delay is not None
+            else getattr(config, "ASSISTANT_LEAVE_INACTIVE_SECONDS", 1800)
+        )
+
+        async def _group_leave() -> None:
+            try:
+                await asyncio.sleep(wait_sec)
+                if self._is_protected_chat(chat_id):
+                    return
+                async with utils.get_chat_lock(chat_id):
+                    if (
+                        await db.get_call(chat_id)
+                        or queue.get_queue(chat_id)
+                        or chat_id in self._assistant_vc_connected
+                    ):
+                        return
+                    ub = await db.get_client(chat_id)
+                    if not ub:
+                        return
+                    try:
+                        await ub.leave_chat(chat_id)
+                        self._assistant_member_chats.discard(chat_id)
+                        logger.info("assistant_auto_leave_inactive chat_id=%s", chat_id)
+                    except Exception as ex:
+                        logger.debug(
+                            "Assistant inactive leave skipped in %s: %s",
+                            chat_id,
+                            sanitize_error(ex),
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                logger.debug("Group leave error in %s: %s", chat_id, sanitize_error(ex))
+
+        task = spawn_tracked_task(_group_leave(), name=f"group_leave:{chat_id}")
+        self._group_leave_tasks[chat_id] = task
+        task.add_done_callback(
+            lambda done_t, cid=chat_id: (
+                self._group_leave_tasks.pop(cid, None)
+                if self._group_leave_tasks.get(cid) is done_t
                 else None
             )
         )
@@ -313,9 +433,10 @@ class TgCall(PyTgCalls):
         status, count, req = self.cast_skip_vote(chat_id, user_id, track_key)
         return status == "passed", count, req
 
-    async def stop(self, chat_id: int) -> None:
+    async def stop(self, chat_id: int, *, schedule_group_leave: bool = True) -> None:
         self.bump_generation(chat_id)
         self.cancel_idle_leave(chat_id)
+        self.cancel_mute_leave(chat_id)
         try:
             from violetmusic.plugins.misc import cancel_chat_prefetch
             cancel_chat_prefetch(chat_id)
@@ -345,11 +466,18 @@ class TgCall(PyTgCalls):
         for item in queued_items:
             self.cleanup_file(item.file_path)
 
+        if schedule_group_leave and chat_id < 0:
+            self.schedule_group_leave(chat_id)
+
     async def stop_all(self) -> None:
+        for cid in list(self._mute_leave_tasks):
+            self.cancel_mute_leave(cid)
+        for cid in list(self._group_leave_tasks):
+            self.cancel_group_leave(cid)
         for chat_id in list(db.active_calls):
             try:
                 async with utils.get_chat_lock(chat_id):
-                    await self.stop(chat_id)
+                    await self.stop(chat_id, schedule_group_leave=False)
             except Exception:
                 pass
 
@@ -537,6 +665,7 @@ class TgCall(PyTgCalls):
     ) -> None:
         t0 = time.perf_counter()
         self.cancel_idle_leave(chat_id)
+        self.cancel_group_leave(chat_id)
         expected_gen = self.get_generation(chat_id)
         client = await db.get_assistant(chat_id)
         _lang = await lang.get_lang(chat_id)
@@ -1048,6 +1177,25 @@ class TgCall(PyTgCalls):
                     self._assistant_vc_connected.discard(update.chat_id)
                     async with utils.get_chat_lock(update.chat_id):
                         await self.stop(update.chat_id)
+                else:
+                    muted_status = getattr(types.ChatUpdate.Status, "MUTED", None)
+                    unmuted_status = getattr(types.ChatUpdate.Status, "UNMUTED", None)
+                    if muted_status is not None and update.status == muted_status:
+                        self.handle_assistant_mute_state(update.chat_id, True)
+                    elif unmuted_status is not None and update.status == unmuted_status:
+                        self.handle_assistant_mute_state(update.chat_id, False)
+            else:
+                participant_cls = getattr(types, "UpdatedGroupCallParticipant", None)
+                if participant_cls is not None and isinstance(update, participant_cls):
+                    participant = getattr(update, "participant", None)
+                    p_uid = getattr(participant, "user_id", None)
+                    ub = await db.get_client(update.chat_id)
+                    if ub and p_uid == getattr(ub, "id", None):
+                        is_muted = bool(
+                            getattr(participant, "muted", False)
+                            or getattr(participant, "muted_by_admin", False)
+                        )
+                        self.handle_assistant_mute_state(update.chat_id, is_muted)
 
 
     async def boot(self) -> None:
