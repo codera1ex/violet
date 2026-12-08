@@ -227,10 +227,10 @@ class TestTelegramCloudCache(unittest.IsolatedAsyncioTestCase):
         vid = "missVid1234"
         calls = TgCall()
         media = Track(id=vid, title="Cold Song", duration_sec=200, video=False)
-        fake_file = str(_media_cache.CACHE_AUDIO_DIR / f"{vid}.opus")
+        fake_file = str(_media_cache.CACHE_AUDIO_DIR / f"{vid}.m4a")
 
         async def _fake_cold(*args, **kwargs):
-            Path(fake_file).write_bytes(b"OggS" + b"1" * 20000)
+            Path(fake_file).write_bytes(b"ftypM4A" + b"1" * 20000)
             return fake_file, False
 
         with patch("violetmusic.core.calls.yt.prepare_progressive_or_full", side_effect=_fake_cold) as mock_cold:

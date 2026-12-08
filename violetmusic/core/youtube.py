@@ -748,15 +748,15 @@ class YouTube:
         from violetmusic.helpers._media_cache import CACHE_AUDIO_DIR
 
         CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
-        tmp_path = CACHE_AUDIO_DIR / f"{video_id}.tmp.opus"
+        out_path = CACHE_AUDIO_DIR / f"{video_id}.m4a"
+        tmp_path = CACHE_AUDIO_DIR / f"{video_id}.tmp.m4a"
 
         can_stream_copy = False
         if not config.AUDIO_PEAK_PROTECT and not config.AUDIO_VIBE_ENHANCE:
             probe = self._probe_audio_sync(source_path)
             can_stream_copy = (
                 probe is not None
-                and probe[0] == "opus"
+                and probe[0] == "aac"
                 and probe[1] == config.AUDIO_SAMPLE_RATE
                 and probe[2] == config.AUDIO_CHANNELS
             )
@@ -774,20 +774,16 @@ class YouTube:
                 "-i",
                 source_path,
                 "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                config.AUDIO_BITRATE,
                 "-ar",
                 str(config.AUDIO_SAMPLE_RATE),
                 "-ac",
                 str(config.AUDIO_CHANNELS),
-                "-c:a",
-                "libopus",
-                "-b:a",
-                config.AUDIO_BITRATE,
-                "-vbr",
-                "on",
-                "-compression_level",
-                "10",
-                "-application",
-                "audio",
+                "-movflags",
+                "+faststart",
             ]
             if with_filters:
                 filters = []
@@ -1155,11 +1151,14 @@ class YouTube:
             return None
 
         CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-        target_path = CACHE_AUDIO_DIR / f"{video_id}.opus"
+        audio_obj = getattr(matched_msg, "audio", None)
+        audio_mime = (getattr(audio_obj, "mime_type", None) or "").lower()
+        audio_fname = (getattr(audio_obj, "file_name", None) or "").lower()
+        ext = ".opus" if ("opus" in audio_mime or audio_fname.endswith(".opus")) else ".m4a"
+        target_path = CACHE_AUDIO_DIR / f"{video_id}{ext}"
         try:
             downloaded = await ub.download_media(matched_msg, file_name=str(target_path))
             if downloaded and os.path.isfile(downloaded) and os.path.getsize(downloaded) > 10240:
-                audio_obj = matched_msg.audio
                 await save_tg_cached_audio(
                     video_id=video_id,
                     tg_file_id=getattr(audio_obj, "file_id", "") or "",
@@ -1167,7 +1166,7 @@ class YouTube:
                     tg_message_id=matched_msg.id,
                     title=(getattr(audio_obj, "title", None) or title or "Unknown")[:64],
                     duration=int(getattr(audio_obj, "duration", 0) or duration or 0),
-                    media_type=getattr(audio_obj, "mime_type", None) or "audio/opus",
+                    media_type=getattr(audio_obj, "mime_type", None) or ("audio/opus" if ext == ".opus" else "audio/mp4"),
                 )
                 logger.info("assistant_storage_hit ok id=%s msg_id=%s", video_id, matched_msg.id)
                 return str(downloaded)
@@ -1224,6 +1223,7 @@ class YouTube:
                         msg = await app.send_audio(
                             chat_id=storage_chat_id,
                             audio=file_path,
+                            file_name=os.path.basename(file_path),
                             title=safe_title,
                             duration=int(duration or 0),
                             performer=safe_uploader,
@@ -1231,6 +1231,9 @@ class YouTube:
                         )
                         audio_obj = getattr(msg, "audio", None)
                         if msg and audio_obj and getattr(audio_obj, "file_id", None):
+                            default_mime = (
+                                "audio/opus" if file_path.lower().endswith(".opus") else "audio/mp4"
+                            )
                             await save_tg_cached_audio(
                                 video_id=video_id,
                                 tg_file_id=audio_obj.file_id,
@@ -1238,7 +1241,7 @@ class YouTube:
                                 tg_message_id=msg.id,
                                 title=safe_title,
                                 duration=int(duration or 0),
-                                media_type=getattr(audio_obj, "mime_type", None) or "audio/opus",
+                                media_type=getattr(audio_obj, "mime_type", None) or default_mime,
                             )
                             self.set_upload_state(video_id, "TG_CACHED")
                             record_upload_success()

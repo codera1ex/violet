@@ -53,7 +53,7 @@ def _collect_cacheinfo_sync() -> dict:
     cache_bytes = 0
     if CACHE_AUDIO_DIR.is_dir():
         for entry in CACHE_AUDIO_DIR.iterdir():
-            if entry.is_file() and entry.suffix == ".opus":
+            if entry.is_file() and entry.suffix in (".m4a", ".opus"):
                 opus_count += 1
                 try:
                     cache_bytes += entry.stat().st_size

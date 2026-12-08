@@ -60,12 +60,13 @@ def _file_valid_sync(file_path: str) -> tuple[bool, int]:
 def find_cached_audio_on_disk(video_id: str, min_bytes: int = 10240) -> str | None:
     if not video_id:
         return None
-    candidate = CACHE_AUDIO_DIR / f"{video_id}.opus"
-    try:
-        if candidate.is_file() and candidate.stat().st_size > min_bytes:
-            return str(candidate)
-    except OSError:
-        pass
+    for ext in (".m4a", ".opus"):
+        candidate = CACHE_AUDIO_DIR / f"{video_id}{ext}"
+        try:
+            if candidate.is_file() and candidate.stat().st_size > min_bytes:
+                return str(candidate)
+        except OSError:
+            pass
     return None
 
 

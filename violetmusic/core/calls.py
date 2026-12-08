@@ -549,7 +549,9 @@ class TgCall(PyTgCalls):
             tg_row = await get_tg_cached_audio(media.id)
             if tg_row and (tg_row.get("tg_file_id") or (tg_row.get("tg_chat_id") and tg_row.get("tg_message_id"))):
                 CACHE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-                target_path = CACHE_AUDIO_DIR / f"{media.id}.opus"
+                row_mime = (tg_row.get("media_type") or "").lower()
+                ext = ".opus" if "opus" in row_mime else ".m4a"
+                target_path = CACHE_AUDIO_DIR / f"{media.id}{ext}"
                 downloaded = None
                 try:
                     async with MEDIA_SCHEDULER.slot(priority=PRIORITY_MEDIUM):

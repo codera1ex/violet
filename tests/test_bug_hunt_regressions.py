@@ -439,15 +439,16 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
         mock_probe.assert_not_called()
         self.assertIsNotNone(out)
+        self.assertTrue(out.endswith(".m4a"))
         self.assertEqual(len(captured_cmds), 1)
         cmd_str = " ".join(captured_cmds[0])
-        self.assertIn("libopus", cmd_str)
+        self.assertIn("-c:a aac", cmd_str)
         self.assertIn(config.AUDIO_BITRATE, cmd_str)
         self.assertIn("48000", cmd_str)
+        self.assertIn("-movflags +faststart", cmd_str)
         self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
         self.assertIn("alimiter=", cmd_str)
         self.assertIn("aresample=48000", cmd_str)
-        self.assertIn("-compression_level 10", cmd_str)
         self.assertIn("equalizer=", cmd_str)
 
     async def test_replay_reresolves_missing_local_file(self):
@@ -714,7 +715,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(cfg.VC_IDLE_GRACE, 15)
         self.assertIsInstance(cfg.AUTOPLAY_DEFAULT, bool)
         self.assertGreaterEqual(cfg.AUTOPLAY_MAX_CONSECUTIVE, 1)
-        self.assertEqual(cfg.AUDIO_BITRATE, "160k")
+        self.assertEqual(cfg.AUDIO_BITRATE, "256k")
         self.assertGreaterEqual(cfg.VC_MUTE_LEAVE_SECONDS, 15)
         self.assertGreaterEqual(cfg.ASSISTANT_LEAVE_INACTIVE_SECONDS, 60)
 
@@ -761,9 +762,10 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
     async def test_extract_audio_sync_spotify_mastering_chain(self):
         from config import Config
+        from violetmusic.helpers import _media_cache
 
         fresh_cfg = Config()
-        self.assertEqual(fresh_cfg.AUDIO_BITRATE, "160k")
+        self.assertEqual(fresh_cfg.AUDIO_BITRATE, "256k")
         yt_inst = YouTube()
         src = self.tmp_path / "spotify_in.webm"
         src.write_bytes(b"12345")
@@ -771,27 +773,41 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
         def _fake_run(cmd, **kwargs):
             captured_cmds.append(cmd)
-            Path(cmd[-1]).write_bytes(b"OggS" + b"0" * 20480)
+            Path(cmd[-1]).write_bytes(b"ftypM4A" + b"0" * 20480)
             return SimpleNamespace(returncode=0, stderr="")
 
-        with patch.object(config, "AUDIO_BITRATE", "160k"), \
+        with patch.object(config, "AUDIO_BITRATE", "256k"), \
              patch.object(config, "AUDIO_VIBE_ENHANCE", True), \
              patch.object(config, "AUDIO_PEAK_PROTECT", True), \
              patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_run):
             out = yt_inst._extract_audio_sync(str(src), "spotVid0001", title="Romantic Song", artist="Atif")
 
         self.assertIsNotNone(out)
+        self.assertTrue(out.endswith(".m4a"))
         cmd_str = " ".join(captured_cmds[0])
-        self.assertIn("-c:a libopus", cmd_str)
+        self.assertIn("-c:a aac", cmd_str)
+        self.assertIn("-b:a 256k", cmd_str)
         self.assertIn("-ar 48000", cmd_str)
         self.assertIn("-ac 2", cmd_str)
-        self.assertIn("-b:a 160k", cmd_str)
-        self.assertIn("-vbr on", cmd_str)
-        self.assertIn("-compression_level 10", cmd_str)
-        self.assertIn("-application audio", cmd_str)
+        self.assertIn("-movflags +faststart", cmd_str)
         self.assertIn("loudnorm=I=-14:TP=-1.0:LRA=11", cmd_str)
         self.assertIn("alimiter=limit=0.95:attack=5:release=50", cmd_str)
         self.assertIn("aresample=48000", cmd_str)
+
+        # Backwards compatibility: .opus fallback when .m4a absent, .m4a preferred when both exist
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "compat_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            opus_old = cache_dir / "compat00001.opus"
+            opus_old.write_bytes(b"OggS" + b"1" * 20000)
+            self.assertEqual(_media_cache.find_cached_audio_on_disk("compat00001"), str(opus_old))
+            m4a_new = cache_dir / "compat00001.m4a"
+            m4a_new.write_bytes(b"ftypM4A" + b"2" * 20000)
+            self.assertEqual(_media_cache.find_cached_audio_on_disk("compat00001"), str(m4a_new))
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
 
 
 if __name__ == "__main__":
