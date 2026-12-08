@@ -719,6 +719,12 @@ class TgCall(PyTgCalls):
             use_prefetch_sem=use_prefetch_sem,
             priority=eff_priority,
         )
+        if (
+            local_path
+            and not local_path.startswith(("http://", "https://"))
+            and (not os.path.isfile(local_path) or os.path.getsize(local_path) <= 10240)
+        ):
+            local_path = None
         setattr(media, "_is_progressive", is_progressive)
         elapsed = (time.perf_counter() - t0) * 1000
         if local_path:

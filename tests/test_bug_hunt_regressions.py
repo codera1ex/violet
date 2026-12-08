@@ -1103,8 +1103,8 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
     async def test_yt_extractor_args_lean_clients_and_slow_tgcalls_play_warning(self):
         args_nocookie = YouTube._yt_extractor_args(None)["youtube"]
-        self.assertEqual(args_nocookie["player_client"], ["android_vr", "android", "web_safari"])
-        self.assertNotIn("hls", args_nocookie["skip"])
+        self.assertEqual(args_nocookie["player_client"], ["android_vr", "default", "web_safari"])
+        self.assertIn("hls", args_nocookie["skip"])
 
         args_cookie = YouTube._yt_extractor_args("cookies.txt")["youtube"]
         self.assertEqual(args_cookie["player_client"], ["tv", "web_safari", "default"])
@@ -1142,6 +1142,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_tg_cache_download_times_out_cleans_partial_preserves_row_and_falls_back_to_disk_dl(self):
         import asyncio
+        import os
         from violetmusic.helpers import _media_cache
 
         vid = "slowTgHit01"
@@ -1367,6 +1368,7 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _FakeYDL(opts)), \
              patch.object(yt_inst, "get_cookies", return_value=None), \
              patch.object(yt_inst, "_extract_audio", new_callable=AsyncMock, return_value=str(fallback_media)), \
+             patch.object(yt_inst, "schedule_tg_upload"), \
              patch("violetmusic.helpers._media_cache.put_cached_audio", new_callable=AsyncMock), \
              patch("violetmusic.core.youtube.logger.warning") as mock_warn:
             out_path = await yt_inst._download_impl(video_id, video=False)
@@ -1374,9 +1376,12 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out_path, str(fallback_media))
         self.assertEqual(len(seen_opts), 2)
         self.assertNotIn("dash", seen_opts[1]["extractor_args"]["youtube"]["skip"])
-        self.assertTrue(
-            any("format unavailable" in str(c.args[0]) for c in mock_warn.call_args_list if c.args)
+        warn_texts = " | ".join(
+            str(c.args[0] % c.args[1:]) if len(c.args) > 1 else str(c.args[0])
+            for c in mock_warn.call_args_list
+            if c.args
         )
+        self.assertIn("format_unavailable", warn_texts)
 
         # Also verify get_stream_url retries once on format unavailability
         seen_opts.clear()
@@ -1494,6 +1499,281 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Premature StreamEnded" in m for m in warn_msgs))
         self.assertTrue(any("Unhandled ChatUpdate" in m for m in warn_msgs))
         self.assertTrue(any("Unhandled PyTgCalls update" in m for m in warn_msgs))
+
+    async def test_ytdlp_http_403_triggers_fresh_extraction_and_sanitizes_secrets(self):
+        from yt_dlp.utils import DownloadError
+        from violetmusic.core.youtube import YouTube, sanitize_error
+
+        sanitized = sanitize_error(
+            "HTTP Error 403 on https://rr3---sn.googlevideo.com/videoplayback?sig=SECRET123 Cookie: SID=abc Authorization: Bearer tok"
+        )
+        self.assertNotIn("SECRET123", sanitized)
+        self.assertNotIn("SID=abc", sanitized)
+        self.assertNotIn("Bearer tok", sanitized)
+        self.assertIn("<url>", sanitized)
+        self.assertIn("<redacted>", sanitized)
+
+        from violetmusic.helpers import _media_cache
+
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "http403_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            yt_inst = YouTube()
+            vid = "http403Rec1"
+            raw_dl = self.tmp_path / f"{vid}.webm"
+            raw_dl.write_bytes(b"OggS" + b"h" * 20480)
+            expected_m4a = cache_dir / f"{vid}.m4a"
+            attempts: list[dict] = []
+
+            class _Fake403YDL:
+                def __init__(self, opts):
+                    self._opts = opts
+                    attempts.append(opts)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extract_info(self, url, download=True):
+                    if len(attempts) == 1:
+                        raise DownloadError(
+                            "ERROR: unable to download video data: HTTP Error 403: Forbidden at https://signed.example/videoplayback?sig=TOPSECRET"
+                        )
+                    return {
+                        "title": "Recovered Track",
+                        "channel": "Channel",
+                        "duration": 200,
+                        "ext": "webm",
+                        "acodec": "opus",
+                    }
+
+                def prepare_filename(self, info):
+                    return str(raw_dl)
+
+            def _fake_ffmpeg(cmd, *args, **kwargs):
+                Path(cmd[-1]).write_bytes(b"ftypM4A" + b"m" * 20480)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _Fake403YDL(opts)), \
+                 patch.object(yt_inst, "get_cookies", return_value=None), \
+                 patch("violetmusic.core.youtube.subprocess.run", side_effect=_fake_ffmpeg), \
+                 patch.object(yt_inst, "schedule_tg_upload"), \
+                 patch("violetmusic.core.youtube.logger.warning") as mock_warn:
+                out_path = await yt_inst._download_impl(vid, video=False)
+
+            self.assertEqual(out_path, str(expected_m4a))
+            self.assertTrue(expected_m4a.is_file() and expected_m4a.stat().st_size > 10240)
+            self.assertEqual(len(attempts), 2)
+            self.assertFalse(attempts[1]["cachedir"])
+            self.assertNotEqual(
+                attempts[0]["extractor_args"]["youtube"]["player_client"],
+                attempts[1]["extractor_args"]["youtube"]["player_client"],
+            )
+            warn_texts = " | ".join(str(c.args[0] % c.args[1:]) if len(c.args) > 1 else str(c.args[0]) for c in mock_warn.call_args_list if c.args)
+            self.assertNotIn("TOPSECRET", warn_texts)
+            self.assertIn("http_403", warn_texts)
+
+            # All 3 recovery attempts fail with 403 -> clean bounded exit returning None
+            attempts.clear()
+
+            class _Always403YDL(_Fake403YDL):
+                def extract_info(self, url, download=True):
+                    raise DownloadError("HTTP Error 403: Forbidden")
+
+            with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _Always403YDL(opts)), \
+                 patch.object(yt_inst, "get_cookies", return_value=None):
+                fail_path = await yt_inst._download_impl("http403Fail", video=False)
+
+            self.assertIsNone(fail_path)
+            self.assertEqual(len(attempts), 3)
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+    async def test_prefetch_disabled_allows_normal_autoplay_and_releases_locks(self):
+        from violetmusic.helpers import utils
+
+        chat_id = -100777999008
+        queue.clear(chat_id)
+        await db.add_call(chat_id)
+        await db.set_autoplay(chat_id, True)
+        finished = Track(id="pfOffSeed01", title="Seed Song", duration_sec=180)
+        queue.add(chat_id, finished)
+
+        cand_bad = Track(id="pfOffBad001", title="Broken Track")
+        cand_good = Track(id="pfOffGood02", title="Working Track")
+        good_file = self.tmp_path / "pfOffGood02.m4a"
+        good_file.write_bytes(b"ftypM4A" + b"p" * 20480)
+
+        calls = TgCall()
+
+        async def _fake_resolve(cand, **kwargs):
+            return str(good_file) if cand.id == "pfOffGood02" else None
+
+        with patch.object(config, "PREFETCH_ENABLED", False), \
+             patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, return_value=SimpleNamespace(id=77)), \
+             patch(
+                 "violetmusic.core.calls.yt.search_related_candidates",
+                 new_callable=AsyncMock,
+                 return_value=[cand_bad, cand_good],
+             ), \
+             patch.object(calls, "resolve_playable_path", side_effect=_fake_resolve), \
+             patch.object(calls, "play_media", new_callable=AsyncMock) as mock_play:
+            calls.schedule_autoplay_prefetch(chat_id, finished)
+            self.assertNotIn(chat_id, calls._autoplay_prefetch_tasks)
+            async with utils.get_chat_lock(chat_id):
+                await calls.play_next(chat_id)
+
+        self.assertFalse(utils.get_chat_lock(chat_id).locked())
+        self.assertEqual(mock_play.await_count, 1)
+        self.assertEqual(mock_play.await_args.args[2].id, "pfOffGood02")
+        self.assertIn("pfOffBad001", calls._history[chat_id])
+
+    async def test_partial_download_rejected_and_not_cached_or_played(self):
+        from violetmusic.core.youtube import YouTube
+
+        yt_inst = YouTube()
+        vid = "partVid0001"
+        partial_file = self.tmp_path / f"{vid}.webm"
+        partial_file.write_bytes(b"partial-1234")  # <= 10240 bytes
+
+        class _PartialYDL:
+            def __init__(self, opts):
+                self._opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                return {"title": "Partial Song", "duration": 120, "ext": "webm"}
+
+            def prepare_filename(self, info):
+                return str(partial_file)
+
+        with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _PartialYDL(opts)), \
+             patch.object(yt_inst, "get_cookies", return_value=None), \
+             patch.object(yt_inst, "_extract_audio", new_callable=AsyncMock) as mock_ext, \
+             patch("violetmusic.helpers._media_cache.put_cached_audio", new_callable=AsyncMock) as mock_put:
+            res = await yt_inst._download_impl(vid, video=False)
+
+        self.assertIsNone(res)
+        mock_ext.assert_not_awaited()
+        mock_put.assert_not_awaited()
+
+        # Also verify resolve_playable_path rejects <=10KB local paths
+        calls = TgCall()
+        media = Track(id="tinyPlay001", title="Tiny File", duration_sec=100, video=False)
+        with patch("violetmusic.core.calls.yt.prepare_progressive_or_full", new_callable=AsyncMock, return_value=(str(partial_file), False)), \
+             patch("violetmusic.core.calls.yt.search_assistant_storage_channel", new_callable=AsyncMock, return_value=None):
+            resolved = await calls.resolve_playable_path(media)
+        self.assertIsNone(resolved)
+
+        # Also verify failed _extract_audio does NOT fall back to raw source_path
+        valid_src = self.tmp_path / "raw_bad.webm"
+        valid_src.write_bytes(b"OggS" + b"x" * 20480)
+
+        class _ValidSrcYDL(_PartialYDL):
+            def prepare_filename(self, info):
+                return str(valid_src)
+
+        with patch("yt_dlp.YoutubeDL", side_effect=lambda opts: _ValidSrcYDL(opts)), \
+             patch.object(yt_inst, "get_cookies", return_value=None), \
+             patch.object(yt_inst, "_extract_audio", new_callable=AsyncMock, return_value=None), \
+             patch("violetmusic.helpers._media_cache.put_cached_audio", new_callable=AsyncMock) as mock_put2:
+            res2 = await yt_inst._download_impl("badTransc01", video=False)
+
+        self.assertIsNone(res2)
+        mock_put2.assert_not_awaited()
+
+        # Verify cleanup removes partial <vid>.* without touching cache_audio, prefix siblings, or active sibling mode
+        import asyncio
+        import os
+        from violetmusic.helpers import _media_cache
+
+        orig_cwd = os.getcwd()
+        orig_cache_dir2 = _media_cache.CACHE_AUDIO_DIR
+        os.chdir(self.tmp_path)
+        try:
+            dl_dir = Path("downloads")
+            dl_dir.mkdir(exist_ok=True)
+            cache_sub = dl_dir / "cache_audio"
+            cache_sub.mkdir(exist_ok=True)
+            _media_cache.CACHE_AUDIO_DIR = cache_sub
+
+            part_target = dl_dir / "partClean1.webm.part"
+            part_target.write_bytes(b"half")
+            prefix_sibling = dl_dir / "partClean1Extra.webm"
+            prefix_sibling.write_bytes(b"OggS" + b"9" * 20000)
+            cached_m4a = cache_sub / "partClean1.m4a"
+            cached_m4a.write_bytes(b"ftypM4A" + b"v" * 20480)
+            video_dl = dl_dir / "partClean1.mp4"
+            video_dl.write_bytes(b"ftypmp42" + b"v" * 20480)
+
+            active_sib = asyncio.create_task(asyncio.sleep(0.05))
+            yt_inst._inflight_downloads[("partClean1", True)] = active_sib
+            try:
+                yt_inst._cleanup_partial_downloads("partClean1", video=False)
+                self.assertTrue(part_target.exists())
+                self.assertTrue(video_dl.exists())
+            finally:
+                yt_inst._inflight_downloads.pop(("partClean1", True), None)
+                await active_sib
+
+            yt_inst._cleanup_partial_downloads("partClean1", video=False)
+            self.assertFalse(part_target.exists())
+            self.assertTrue(prefix_sibling.exists())
+            self.assertTrue(cached_m4a.exists())
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir2
+            os.chdir(orig_cwd)
+
+    async def test_concurrent_downloads_single_flight_and_lock_release(self):
+        import asyncio
+        from violetmusic.core.youtube import YouTube
+        from violetmusic.helpers import utils
+
+        yt_inst = YouTube()
+        vid = "concSingle1"
+        out_file = self.tmp_path / f"{vid}.m4a"
+        out_file.write_bytes(b"ftypM4A" + b"s" * 20480)
+        impl_calls = 0
+
+        async def _slow_impl(*args, **kwargs):
+            nonlocal impl_calls
+            impl_calls += 1
+            await asyncio.sleep(0.03)
+            return str(out_file)
+
+        with patch.object(yt_inst, "_download_impl", side_effect=_slow_impl), \
+             patch("violetmusic.helpers._media_cache.find_cached_audio_on_disk", return_value=None), \
+             patch("violetmusic.helpers._media_cache.get_valid_cached_audio", new_callable=AsyncMock, return_value=None):
+            results = await asyncio.gather(*[yt_inst.download(vid) for _ in range(4)])
+
+        self.assertEqual(impl_calls, 1)
+        self.assertEqual(results, [str(out_file)] * 4)
+
+        # Verify total autoplay/download failure leaves chat lock unlocked and call removed
+        chat_id = -100777999009
+        queue.clear(chat_id)
+        await db.add_call(chat_id)
+        queue.add(chat_id, Track(id="failAll0001", title="Failing Track", duration_sec=180))
+        calls = TgCall()
+
+        with patch.object(calls, "_has_human_listeners", new_callable=AsyncMock, return_value=True), \
+             patch("violetmusic.core.calls.yt.search_related_candidates", new_callable=AsyncMock, return_value=[]), \
+             patch.object(calls, "schedule_idle_leave"):
+            async with utils.get_chat_lock(chat_id):
+                await calls.play_next(chat_id)
+
+        self.assertFalse(utils.get_chat_lock(chat_id).locked())
+        self.assertFalse(await db.get_call(chat_id))
 
 
 if __name__ == "__main__":
