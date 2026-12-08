@@ -572,7 +572,7 @@ class TgCall(PyTgCalls):
                 ff_parts.append("-probesize 131072 -analyzeduration 500000")
             return types.MediaStream(
                 media_path=path,
-                audio_parameters=types.AudioQuality.HIGH,
+                audio_parameters=types.AudioQuality.STUDIO,
                 video_parameters=types.VideoQuality.HD_720p,
                 audio_flags=types.MediaStream.Flags.REQUIRED,
                 video_flags=(

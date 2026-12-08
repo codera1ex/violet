@@ -59,17 +59,12 @@ class Config:
         self.API_KEY = getenv("API_KEY", None)
         self.YTDLP_PROXY_URL = _normalize_proxy_url(getenv("YTDLP_PROXY_URL"))
 
-    def get_storage_chat_id(self) -> int:
-        if self.STORAGE_CHANNEL_ID != 0:
-            return self.STORAGE_CHANNEL_ID
-        return self.LOGGER_ID or getattr(self, "LOG_GROUP_ID", 0)
-
         self.AUTO_LEAVE: bool = getenv("AUTO_LEAVE", "False").lower() == "true"
         self.AUTO_END: bool = getenv("AUTO_END", "True").lower() == "true"
         self.VC_IDLE_GRACE: int = max(15, int(getenv("VC_IDLE_GRACE", 60)))
         self.AUTOPLAY_DEFAULT: bool = getenv("AUTOPLAY_DEFAULT", "True").lower() == "true"
         self.AUTOPLAY_MAX_CONSECUTIVE: int = max(1, int(getenv("AUTOPLAY_MAX_CONSECUTIVE", 15)))
-    
+
         self.THUMB_GEN: bool = getenv("THUMB_GEN", "True").lower() == "true"
         self.VIDEO_PLAY: bool = getenv("VIDEO_PLAY", "True").lower() == "true"
 
@@ -84,6 +79,11 @@ class Config:
         self.START_IMG_URL = (getenv("START_IMG_URL") or getenv("START_IMG") or "").strip() or None
         self.START_IMG = self.START_IMG_URL or self.START_BANNER_PATH
         self.PING_IMG = getenv("PING_IMG", self.START_IMG)
+
+    def get_storage_chat_id(self) -> int:
+        if self.STORAGE_CHANNEL_ID != 0:
+            return self.STORAGE_CHANNEL_ID
+        return self.LOGGER_ID or getattr(self, "LOG_GROUP_ID", 0)
 
     def check(self):
         missing = [

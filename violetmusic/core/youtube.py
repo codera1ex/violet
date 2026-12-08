@@ -705,30 +705,35 @@ class YouTube:
                 "equalizer=f=2400:width_type=o:width=1.5:g=1.6",
                 "equalizer=f=9000:width_type=s:width=1.5:g=0.8",
                 "acompressor=threshold=-20dB:ratio=1.8:attack=20:release=180:makeup=1.2",
+                "alimiter=limit=0.95:attack=5:release=50",
             ],
             "romantic": [
                 "equalizer=f=95:width_type=o:width=1.4:g=1.6",
                 "equalizer=f=2600:width_type=o:width=1.6:g=1.4",
                 "equalizer=f=10000:width_type=s:width=1.5:g=1.2",
                 "acompressor=threshold=-18dB:ratio=2.0:attack=15:release=150:makeup=1.4",
+                "alimiter=limit=0.95:attack=5:release=50",
             ],
             "chill_lofi": [
                 "equalizer=f=105:width_type=o:width=1.5:g=1.8",
                 "equalizer=f=3200:width_type=o:width=1.6:g=-0.8",
                 "equalizer=f=8500:width_type=s:width=1.5:g=0.6",
                 "acompressor=threshold=-19dB:ratio=2.0:attack=20:release=160:makeup=1.2",
+                "alimiter=limit=0.95:attack=5:release=50",
             ],
             "party_upbeat": [
                 "equalizer=f=75:width_type=o:width=1.2:g=2.2",
                 "equalizer=f=3000:width_type=o:width=1.5:g=1.3",
                 "equalizer=f=10500:width_type=s:width=1.4:g=1.4",
                 "acompressor=threshold=-16dB:ratio=2.6:attack=10:release=110:makeup=1.8",
+                "alimiter=limit=0.95:attack=5:release=50",
             ],
             "neutral": [
                 "equalizer=f=90:width_type=o:width=1.4:g=1.4",
                 "equalizer=f=2800:width_type=o:width=1.6:g=1.2",
                 "equalizer=f=9500:width_type=s:width=1.5:g=1.0",
                 "acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140:makeup=1.5",
+                "alimiter=limit=0.95:attack=5:release=50",
             ],
         }
         return mood, list(profiles[mood])
@@ -788,9 +793,12 @@ class YouTube:
                 filters = []
                 if config.AUDIO_VIBE_ENHANCE:
                     filters.extend(mood_filters)
-                if config.AUDIO_PEAK_PROTECT:
+                if config.AUDIO_PEAK_PROTECT and not any(
+                    f.startswith("alimiter=") for f in filters
+                ):
                     filters.append("alimiter=limit=0.95:attack=5:release=50")
                 if filters:
+                    filters.insert(0, f"aresample={config.AUDIO_SAMPLE_RATE}")
                     base.extend(["-af", ",".join(filters)])
             base.append(str(tmp_path))
             return base
@@ -1258,7 +1266,7 @@ class YouTube:
                             continue
                         self.set_upload_state(video_id, "UPLOAD_FAILED")
                         record_upload_failure()
-                        logger.debug(
+                        logger.warning(
                             "tg_cloud_upload failed for %s after %d attempts: %s",
                             video_id,
                             max_attempts,

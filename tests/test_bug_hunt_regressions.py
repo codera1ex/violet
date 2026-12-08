@@ -675,6 +675,43 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         mock_add_bl.assert_awaited_once_with(neg_group_id)
         self.assertNotIn(neg_group_id, fake_bl_users)
 
+    async def test_calls_build_stream_uses_audio_quality_studio(self):
+        import inspect
+        import violetmusic.core.calls as calls_mod
+
+        src = inspect.getsource(calls_mod.TgCall.play_media)
+        self.assertIn("types.AudioQuality.STUDIO", src)
+        self.assertNotIn("types.AudioQuality.HIGH", src)
+
+    async def test_eq_profiles_all_end_with_alimiter(self):
+        samples = [
+            ("Sad Song", "Arijit Singh"),
+            ("Romantic Love Song", "Atif Aslam"),
+            ("Lofi Chill Beats", "Study"),
+            ("Party Dance Club Remix", "DJ"),
+            ("Instrumental Track", "Unknown"),
+        ]
+        seen_moods = set()
+        for title, artist in samples:
+            mood, filters = YouTube.get_eq_profile(title=title, artist=artist)
+            seen_moods.add(mood)
+            self.assertTrue(filters, f"Expected non-empty filters for {mood}")
+            self.assertTrue(
+                filters[-1].startswith("alimiter="),
+                f"Expected alimiter at end of {mood} EQ profile, got {filters[-1]}",
+            )
+        self.assertEqual(seen_moods, {"sad", "romantic", "chill_lofi", "party_upbeat", "neutral"})
+
+    async def test_config_initializes_vc_and_autoplay_fields(self):
+        from config import Config
+
+        cfg = Config()
+        self.assertIsInstance(cfg.AUTO_LEAVE, bool)
+        self.assertIsInstance(cfg.AUTO_END, bool)
+        self.assertGreaterEqual(cfg.VC_IDLE_GRACE, 15)
+        self.assertIsInstance(cfg.AUTOPLAY_DEFAULT, bool)
+        self.assertGreaterEqual(cfg.AUTOPLAY_MAX_CONSECUTIVE, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
