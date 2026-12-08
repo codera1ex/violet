@@ -735,7 +735,9 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             mock_stop.assert_not_awaited()
 
             calls.schedule_mute_leave(chat_id, delay=0.01)
-            await asyncio.sleep(0.05)
+            mute_task = calls._mute_leave_tasks.get(chat_id)
+            if mute_task is not None:
+                await mute_task
             mock_stop.assert_awaited_once_with(chat_id)
 
     async def test_group_inactive_leave_cancels_on_play_and_protects_storage(self):
@@ -757,7 +759,9 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
             fake_ub.leave_chat.assert_not_awaited()
 
             calls.schedule_group_leave(chat_id, delay=0.01)
-            await asyncio.sleep(0.05)
+            leave_task = calls._group_leave_tasks.get(chat_id)
+            if leave_task is not None:
+                await leave_task
             fake_ub.leave_chat.assert_awaited_once_with(chat_id)
 
     async def test_extract_audio_sync_spotify_mastering_chain(self):
@@ -852,6 +856,72 @@ class TestBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertIs(getattr(pytg_types.AudioQuality, "MEDIUM"), pytg_types.AudioQuality.MEDIUM)
         self.assertIs(getattr(pytg_types.AudioQuality, "INVALID", pytg_types.AudioQuality.HIGH), pytg_types.AudioQuality.HIGH)
         _ = pyro_types
+
+    async def test_cached_url_skips_ytdlp_extraction_on_fast_path(self):
+        from violetmusic.helpers import _media_cache
+
+        vid = "fastPath001"
+        orig_cache_dir = _media_cache.CACHE_AUDIO_DIR
+        cache_dir = self.tmp_path / "fast_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _media_cache.CACHE_AUDIO_DIR = cache_dir
+        try:
+            cached_m4a = cache_dir / f"{vid}.m4a"
+            cached_m4a.write_bytes(b"ftypM4A" + b"0" * 20480)
+            await db.save_tg_cached_audio(vid, "FID_FAST", -1001, 42, title="Fast Cached Title", duration=195)
+            yt_inst = YouTube()
+            with patch("violetmusic.core.youtube.yt_dlp.YoutubeDL", side_effect=AssertionError("yt-dlp should be skipped")):
+                track = await yt_inst.search(f"https://www.youtube.com/watch?v={vid}", 777, video=False)
+            self.assertIsNotNone(track)
+            self.assertEqual(track.id, vid)
+            self.assertEqual(track.file_path, str(cached_m4a))
+            self.assertEqual(track.title, "Fast Cached Title")
+        finally:
+            _media_cache.CACHE_AUDIO_DIR = orig_cache_dir
+
+    async def test_concurrent_download_prefetch_calls_deduplicated(self):
+        import asyncio
+
+        yt_inst = YouTube()
+        call_count = 0
+
+        async def _slow_dl(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            await asyncio.sleep(0.05)
+            return str(self.tmp_path / "dedup.m4a")
+
+        with patch.object(yt_inst, "_download_impl", side_effect=_slow_dl):
+            res1, res2 = await asyncio.gather(
+                yt_inst.download("dedupVid001", video=False),
+                yt_inst.download("dedupVid001", video=False),
+            )
+        self.assertEqual(call_count, 1)
+        self.assertEqual(res1, res2)
+
+    async def test_now_playing_ui_error_does_not_block_or_crash_stream_start(self):
+        import asyncio
+
+        chat_id = -100777555001
+        await db.add_call(chat_id)
+        queue.clear(chat_id)
+        m4a_file = self.tmp_path / "ui_nonblock.m4a"
+        m4a_file.write_bytes(b"ftypM4A" + b"0" * 20480)
+        track = Track(id="uiNonBlk001", title="UI Non-Block", file_path=str(m4a_file), duration="3:00")
+        queue.add(chat_id, track)
+
+        calls = TgCall()
+        fake_msg = SimpleNamespace(id=606)
+        fake_client = SimpleNamespace(play=AsyncMock())
+
+        with patch("violetmusic.core.calls.db.get_assistant", new_callable=AsyncMock, return_value=fake_client), \
+             patch("violetmusic.core.calls.utils.safe_edit_message", new_callable=AsyncMock, side_effect=RuntimeError("TG UI fail")), \
+             patch("violetmusic.core.calls.utils.safe_send", new_callable=AsyncMock, side_effect=RuntimeError("TG send fail")):
+            await calls.play_media(chat_id, fake_msg, track)
+            await asyncio.sleep(0.02)
+
+        fake_client.play.assert_awaited_once()
+        self.assertIn(chat_id, calls._assistant_vc_connected)
 
 
 if __name__ == "__main__":

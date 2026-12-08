@@ -846,20 +846,35 @@ class TgCall(PyTgCalls):
                     f"{_ded_line}"
                     "</blockquote>"
                 )
-                keyboard = buttons.controls(
-                    chat_id,
-                    autoplay=await db.get_autoplay(chat_id),
-                    vidid=media.id,
+                async def _deliver_now_playing() -> None:
+                    try:
+                        keyboard = buttons.controls(
+                            chat_id,
+                            autoplay=await db.get_autoplay(chat_id),
+                            vidid=media.id,
+                        )
+                        edited = await utils.safe_edit_message(
+                            message, text, reply_markup=keyboard
+                        )
+                        if not edited:
+                            sent = await utils.safe_send(
+                                chat_id, text, reply_markup=keyboard
+                            )
+                            if sent:
+                                media.message_id = sent.id
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as ui_err:
+                        logger.debug(
+                            "Now Playing UI delivery failed in chat=%s: %s",
+                            chat_id,
+                            sanitize_error(ui_err),
+                        )
+
+                spawn_tracked_task(
+                    _deliver_now_playing(),
+                    name=f"now_playing:{chat_id}",
                 )
-                edited = await utils.safe_edit_message(
-                    message, text, reply_markup=keyboard
-                )
-                if not edited:
-                    sent = await utils.safe_send(
-                        chat_id, text, reply_markup=keyboard
-                    )
-                    if sent:
-                        media.message_id = sent.id
         except FileNotFoundError:
             await utils.safe_edit_message(
                 message, _lang["error_no_file"].format(config.SUPPORT_CHAT)

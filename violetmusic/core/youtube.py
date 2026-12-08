@@ -348,6 +348,53 @@ class YouTube:
 
         record_cache_miss()
         if norm_query.startswith(("http://", "https://")) and self.valid(norm_query):
+            if not video:
+                vid_match = re.search(
+                    r"(?:v=|shorts/|youtu\.be/)([A-Za-z0-9_-]{11})",
+                    norm_query,
+                )
+                if vid_match:
+                    fast_vid = vid_match.group(1)
+                    from violetmusic.helpers._media_cache import (
+                        find_cached_audio_on_disk,
+                        get_tg_cached_audio,
+                    )
+
+                    disk_cached = find_cached_audio_on_disk(fast_vid)
+                    tg_row = await get_tg_cached_audio(fast_vid)
+                    has_tg = bool(
+                        tg_row
+                        and (
+                            tg_row.get("tg_file_id")
+                            or (tg_row.get("tg_chat_id") and tg_row.get("tg_message_id"))
+                        )
+                    )
+                    if disk_cached or has_tg:
+                        dur_sec = int((tg_row or {}).get("duration") or 0)
+                        mins, secs = divmod(dur_sec, 60)
+                        hrs, mins = divmod(mins, 60)
+                        dur_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+                        fast_track = Track(
+                            id=fast_vid,
+                            channel_name="",
+                            duration=dur_str,
+                            duration_sec=dur_sec,
+                            message_id=m_id,
+                            title=((tg_row or {}).get("title") or fast_vid)[:64],
+                            thumbnail=f"https://i.ytimg.com/vi/{fast_vid}/hqdefault.jpg",
+                            url=f"{self.base}{fast_vid}",
+                            video=False,
+                            file_path=disk_cached,
+                        )
+                        self._metadata_cache[cache_key] = (
+                            now,
+                            replace(fast_track, message_id=0, file_path=None),
+                        )
+                        if len(self._metadata_cache) > self._cache_max:
+                            self._metadata_cache.popitem(last=False)
+                        record_metric("search_ms", (time.perf_counter() - t0) * 1000.0)
+                        return replace(fast_track, message_id=m_id, file_path=disk_cached, user=None, time=0)
+
             cookie = self.get_cookies()
             flat_opts: dict = {
                 "quiet": True,
