@@ -31,7 +31,7 @@ async def _stats(_, m: types.Message):
     _utext = m.lang["stats_user"].format(
         app.name,
         len(userbot.clients),
-        config.AUTO_LEAVE,
+        getattr(config, "AUTO_LEAVE", False),
         len(db.blacklisted),
         len(app.bl_users),
         len(app.sudoers),

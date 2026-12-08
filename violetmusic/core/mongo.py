@@ -514,7 +514,7 @@ class Database:
                 row = conn.execute(
                     "SELECT lang FROM chats WHERE chat_id = ?", (cid,)
                 ).fetchone()
-                return row["lang"] if row and row["lang"] else config.LANG_CODE
+                return row["lang"] if row and row["lang"] else getattr(config, "LANG_CODE", "en")
 
             self.lang[chat_id] = await self._run(_q, chat_id)
         return self.lang[chat_id]

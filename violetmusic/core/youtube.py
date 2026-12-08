@@ -242,7 +242,7 @@ class YouTube:
             return track
         return None
 
-    async def search_related(
+    async def search_related_candidates(
         self,
         video_id: str = "",
         title: str = "",
@@ -251,7 +251,8 @@ class YouTube:
         exclude_titles: set[str] | None = None,
         m_id: int = 0,
         video: bool = False,
-    ) -> Track | None:
+        max_candidates: int = 3,
+    ) -> list[Track]:
         excluded_ids = set(exclude_ids or ())
         if video_id:
             excluded_ids.add(video_id)
@@ -276,7 +277,7 @@ class YouTube:
             if not track.id or track.id in seen_ids or track.id in excluded_ids:
                 return
             norm = self.normalize_title(track.title or "")
-            if not norm or norm in excluded_titles:
+            if norm and norm in excluded_titles:
                 return
             seen_ids.add(track.id)
 
@@ -324,6 +325,7 @@ class YouTube:
                 "extract_flat": True,
                 "playlistend": 10,
                 "socket_timeout": 3,
+                "source_address": "0.0.0.0",
                 "nocheckcertificate": True,
                 "cookiefile": cookie,
             }
@@ -387,6 +389,9 @@ class YouTube:
                     queries.append(f"{clean_channel} mix")
                 if clean_title:
                     queries.append(f"{clean_title} mix")
+            if not queries:
+                raw_q = (title or "").strip()
+                queries.append(f"{raw_q} song" if raw_q else "trending music mix")
 
             async def _run_search(q: str):
                 _search = VideosSearch(q, limit=10, with_live=False)
@@ -438,12 +443,13 @@ class YouTube:
                         )
 
         if not candidates:
-            return None
+            return []
 
-        best_track, best_score = max(candidates, key=lambda item: item[1])
+        ordered = sorted(candidates, key=lambda item: item[1], reverse=True)
+        best_track, best_score = ordered[0]
         best_ctx = f"{best_track.title or ''} {best_track.channel_name or ''}"
         logger.info(
-            "autoplay_pick id=%s title=%r mood=%s->%s lang=%s->%s score=%d",
+            "autoplay_pick id=%s title=%r mood=%s->%s lang=%s->%s score=%d pool=%d",
             best_track.id,
             best_track.title,
             curr_mood,
@@ -451,8 +457,31 @@ class YouTube:
             curr_lang,
             self.detect_language(best_ctx),
             best_score,
+            len(ordered),
         )
-        return best_track
+        return [t for t, _ in ordered[:max(1, max_candidates)]]
+
+    async def search_related(
+        self,
+        video_id: str = "",
+        title: str = "",
+        channel_name: str | None = None,
+        exclude_ids: set[str] | None = None,
+        exclude_titles: set[str] | None = None,
+        m_id: int = 0,
+        video: bool = False,
+    ) -> Track | None:
+        cands = await self.search_related_candidates(
+            video_id=video_id,
+            title=title,
+            channel_name=channel_name,
+            exclude_ids=exclude_ids,
+            exclude_titles=exclude_titles,
+            m_id=m_id,
+            video=video,
+            max_candidates=1,
+        )
+        return cands[0] if cands else None
 
     async def playlist(self, limit: int, user: str, url: str, video: bool) -> list[Track | None]:
         tracks = []

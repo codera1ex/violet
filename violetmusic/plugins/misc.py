@@ -179,7 +179,7 @@ async def check_empty_vc(chat_id: int, grace_period: int = 60) -> None:
 
 
 async def vc_watcher(sleep: int = 10, grace_period: int | None = None):
-    grace = grace_period if grace_period is not None else config.VC_IDLE_GRACE
+    grace = grace_period if grace_period is not None else getattr(config, "VC_IDLE_GRACE", 60)
     while True:
         await asyncio.sleep(sleep)
         active = set(db.active_calls)

@@ -40,3 +40,22 @@
 [08-Dec-26 11:47:32 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
 [08-Dec-26 11:47:32 - WARNING] - violetmusic: save_tg_cached_audio failed for rollback001: disk I/O error
 [08-Dec-26 11:47:32 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
+[08-Dec-26 13:17:50 - INFO] - violetmusic: Cache directories updated.
+[08-Dec-26 13:17:50 - INFO] - violetmusic: Loaded languages: ar, de, en, es, fr, hi, ja, my, pa, pt, ru, tr, zh
+[08-Dec-26 13:17:51 - INFO] - violetmusic: resolve_playable_path tg_cache_hit (dQw4w9WgXcQ) in 31ms
+[08-Dec-26 13:17:51 - INFO] - violetmusic: resolve_playable_path disk_dl (missVid1234) in 31ms
+[08-Dec-26 13:17:51 - INFO] - violetmusic: resolve_playable_path disk_dl (badFileId01) in 41ms
+[08-Dec-26 13:17:51 - INFO] - violetmusic: tg_cloud_upload ok id=uploadOk001 msg_id=777
+[08-Dec-26 13:17:52 - INFO] - violetmusic: tg_cloud_upload ok id=floodWait01 msg_id=888
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
+[08-Dec-26 13:17:52 - WARNING] - violetmusic: save_tg_cached_audio failed for rollback001: disk I/O error
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Hot disk reaper removed 1 cached audio file(s).
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay check chat=-100444555666 allow=True enabled=True consec=0/15 finished_id=prevVid0002
+[08-Dec-26 13:17:52 - WARNING] - violetmusic: Autoplay failed in chat=-100444555666: boom
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay skipped in chat=-100111222333: no human listeners in VC (participants=1)
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay listener check in chat=-100111222333 returned empty participants; assuming active
+[08-Dec-26 13:17:52 - INFO] - violetmusic: autoplay_pick id=jpTrack0001 title='夜に駆ける' mood=neutral->neutral lang=cjk->cjk score=60 pool=1
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay check chat=-100777888999 allow=True enabled=True consec=0/15 finished_id=prevVid0001
+[08-Dec-26 13:17:52 - WARNING] - violetmusic: Autoplay candidate failed to resolve in chat=-100777888999: badCand0001 ('Unavailable Track')
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay candidate resolved chat=-100777888999 id=goodCand002 title='Good Next Track' (from 'Prev Track')
+[08-Dec-26 13:17:52 - INFO] - violetmusic: Autoplay play dispatched chat=-100777888999 id=goodCand002
